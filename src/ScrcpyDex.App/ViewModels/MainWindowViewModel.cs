@@ -57,17 +57,24 @@ namespace ScrcpyDex.App.ViewModels
         private readonly IWirelessPairingService _wirelessPairingService;
         private readonly AtomicJsonConfigRepository<ScrcpyDeXSettings> _configRepo;
         private readonly AdbDeviceTracker _deviceTracker;
+        private readonly DiagnosticLogService _diagnosticLog = new();
         private readonly SemaphoreSlim _sessionLock = new SemaphoreSlim(1, 1);
         private IStorageProvider? _storageProvider;
         private DispatcherTimer? _telemetryTimer;
         private CancellationTokenSource? _pairingCts;
         private readonly ConcurrentDictionary<string, string> _hardwareSerialCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> _disconnectedDuplicates = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _knownTlsSerials = new(StringComparer.OrdinalIgnoreCase);
         private string? _pendingUnplugUsbSerial;
         private string? _pendingUnplugWirelessSerial;
         private bool _pendingUnplugUsedLegacyTcpIp;
         private bool _hasCompletedInitialScan;
         private bool _isDisposed;
+        private int? _savedPointerSpeed;
+        private string? _pointerSpeedDeviceSerial;
+        private string? _reconnectHardwareSerial;
+        private bool _pendingAutoReconnect;
+        private bool _userInitiatedStop;
 
         public Action? OpenConsoleWindowRequested { get; set; }
 
@@ -446,8 +453,21 @@ namespace ScrcpyDex.App.ViewModels
 
         private bool _isSyncingInputMode;
 
+        public IReadOnlyList<string> AvailableKeyboardModes { get; } = new[]
+        {
+            "Automatic (UHID -> SDK)",
+            "UHID (Physical HID)",
+            "SDK (Android API)",
+            "AOA (Physical USB)",
+            "Disabled"
+        };
+
+        [ObservableProperty]
+        private string _selectedKeyboardMode = "Automatic (UHID -> SDK)";
+
         public IReadOnlyList<string> AvailableInputModes { get; } = new[]
         {
+            "Automatic (UHID -> SDK)",
             "UHID (Relative Mouse)",
             "SDK (Touchscreen / Absolute)",
             "AOA (Physical USB)",
@@ -456,12 +476,12 @@ namespace ScrcpyDex.App.ViewModels
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(TouchscreenModeEnabled))]
-        private string _selectedInputMode = "UHID (Relative Mouse)";
+        private string _selectedInputMode = "Automatic (UHID -> SDK)";
 
         public bool TouchscreenModeEnabled
         {
             get => ScrcpyExecutionService.NormalizeMouseDriver(SelectedInputMode) == "sdk";
-            set => SelectedInputMode = value ? "SDK (Touchscreen / Absolute)" : "UHID (Relative Mouse)";
+            set => SelectedInputMode = value ? "SDK (Touchscreen / Absolute)" : "Automatic (UHID -> SDK)";
         }
 
         partial void OnSelectedInputModeChanged(string value)
@@ -472,7 +492,8 @@ namespace ScrcpyDex.App.ViewModels
             _isSyncingInputMode = true;
             try
             {
-                MouseUhidEnabled = ScrcpyExecutionService.NormalizeMouseDriver(value) == "uhid";
+                string norm = ScrcpyExecutionService.NormalizeMouseDriver(value);
+                MouseUhidEnabled = norm == "uhid" || norm == "auto";
             }
             finally
             {
@@ -494,9 +515,13 @@ namespace ScrcpyDex.App.ViewModels
                 {
                     SelectedInputMode = AvailableInputModes[0];
                 }
-                else if (ScrcpyExecutionService.NormalizeMouseDriver(SelectedInputMode) == "uhid")
+                else
                 {
-                    SelectedInputMode = AvailableInputModes[2];
+                    string norm = ScrcpyExecutionService.NormalizeMouseDriver(SelectedInputMode);
+                    if (norm == "uhid" || norm == "auto")
+                    {
+                        SelectedInputMode = AvailableInputModes[2];
+                    }
                 }
             }
             finally
@@ -505,8 +530,37 @@ namespace ScrcpyDex.App.ViewModels
             }
         }
 
+        public IReadOnlyList<string> AvailableReleaseKeys { get; } = new[]
+        {
+            "LeftAlt",
+            "RightCtrl",
+            "RightAlt",
+            "WindowsKey"
+        };
+
         [ObservableProperty]
-        private bool _forwardShortcuts = false;
+        private string _selectedReleaseKey = "LeftAlt";
+
+        [ObservableProperty]
+        private bool _inputEnabled = true;
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(MouseSensitivityLabel))]
+        private double _mouseSensitivity = 1.0;
+
+        public string MouseSensitivityLabel => $"{MouseSensitivity:0.00}x";
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(ScrollSensitivityLabel))]
+        private double _scrollSensitivity = 1.0;
+
+        public string ScrollSensitivityLabel => $"{ScrollSensitivity:0.00}x";
+
+        [ObservableProperty]
+        private bool _restoreInputOnReconnect = true;
+
+        [ObservableProperty]
+        private bool _forwardShortcuts = true;
 
         [ObservableProperty]
         private bool _stayAwake = false;
@@ -532,11 +586,147 @@ namespace ScrcpyDex.App.ViewModels
         [ObservableProperty]
         private bool _isLogExpanded = true;
 
+        [ObservableProperty]
+        private string _consoleSearchQuery = string.Empty;
+
+        partial void OnConsoleSearchQueryChanged(string value) => ConsoleFilterChanged?.Invoke(this, EventArgs.Empty);
+
+        public IReadOnlyList<string> AvailableLogLevelFilters { get; } = new[]
+        {
+            "ALL (TRACE)",
+            "DEBUG",
+            "INFO",
+            "SUCCESS",
+            "WARN",
+            "ERROR",
+            "CRITICAL"
+        };
+
+        [ObservableProperty]
+        private string _selectedLogLevelFilter = "ALL (TRACE)";
+
+        partial void OnSelectedLogLevelFilterChanged(string value) => ConsoleFilterChanged?.Invoke(this, EventArgs.Empty);
+
+        [ObservableProperty]
+        private bool _autoScrollEnabled = true;
+
+        [ObservableProperty]
+        private bool _isDiagnosticsPanelExpanded = true;
+
+        [ObservableProperty]
+        private bool _redactSensitiveLogs = true;
+
+        partial void OnRedactSensitiveLogsChanged(bool value) => ConsoleFilterChanged?.Invoke(this, EventArgs.Empty);
+
+        public event EventHandler? ConsoleFilterChanged;
+
+        // Live Diagnostics Dashboard Properties
+        [ObservableProperty]
+        private string _diagAdbStatus = "Checking...";
+
+        [ObservableProperty]
+        private string _diagAdbVersion = "--";
+
+        [ObservableProperty]
+        private string _diagDeviceStatus = "Disconnected";
+
+        [ObservableProperty]
+        private string _diagUsbStatus = "Inactive";
+
+        [ObservableProperty]
+        private string _diagWirelessStatus = "Inactive";
+
+        [ObservableProperty]
+        private string _diagPhysicalKeyboardStatus = "Scanning...";
+
+        [ObservableProperty]
+        private string _diagPhysicalMouseStatus = "Scanning...";
+
+        [ObservableProperty]
+        private string _diagKeyboardTransport = "auto";
+
+        [ObservableProperty]
+        private string _diagMouseTransport = "auto";
+
+        [ObservableProperty]
+        private string _diagUhidStatus = "Idle";
+
+        [ObservableProperty]
+        private string _diagSdkFallbackStatus = "Inactive";
+
+        [ObservableProperty]
+        private string _diagInputForwardingState = "Enabled";
+
+        [ObservableProperty]
+        private long _diagKeyboardEventCount;
+
+        [ObservableProperty]
+        private long _diagMouseEventCount;
+
+        [ObservableProperty]
+        private long _diagInputErrorCount;
+
+        [ObservableProperty]
+        private string _diagLastKeyboardEventTime = "--";
+
+        [ObservableProperty]
+        private string _diagLastMouseEventTime = "--";
+
+        [ObservableProperty]
+        private string _diagDecoderName = "--";
+
+        [ObservableProperty]
+        private string _diagRendererName = "--";
+
+        [ObservableProperty]
+        private string _diagStreamingStatus = "Idle";
+
+        [ObservableProperty]
+        private string _diagMainAppStatus = $"Running (PID {Environment.ProcessId})";
+
+        [ObservableProperty]
+        private string _diagScrcpyProcessStatus = "Stopped";
+
+        [ObservableProperty]
+        private string _diagAdbProcessStatus = "Monitoring";
+
+        [ObservableProperty]
+        private string _diagSessionLifecycleState = "Idle";
+
+        [ObservableProperty]
+        private string _diagLastShutdownReason = "None";
+
+        [ObservableProperty]
+        private string _diagProcessTiming = "--";
+
         [RelayCommand]
         public void ToggleLogInspector()
         {
             IsLogExpanded = !IsLogExpanded;
         }
+
+        [RelayCommand]
+        public void ToggleAutoScroll()
+        {
+            AutoScrollEnabled = !AutoScrollEnabled;
+        }
+
+        [RelayCommand]
+        public void ToggleDiagnosticsPanel()
+        {
+            IsDiagnosticsPanelExpanded = !IsDiagnosticsPanelExpanded;
+        }
+
+        public ProcessLogLevel GetMinimumFilteredLogLevel() => SelectedLogLevelFilter switch
+        {
+            "DEBUG" => ProcessLogLevel.Debug,
+            "INFO" => ProcessLogLevel.Info,
+            "SUCCESS" => ProcessLogLevel.Success,
+            "WARN" => ProcessLogLevel.Warning,
+            "ERROR" => ProcessLogLevel.Error,
+            "CRITICAL" => ProcessLogLevel.Critical,
+            _ => ProcessLogLevel.Trace
+        };
 
         #endregion
 
@@ -753,8 +943,10 @@ namespace ScrcpyDex.App.ViewModels
             string configFilePath = Path.Combine(configDir, "settings.json");
             _configRepo = configRepo ?? new AtomicJsonConfigRepository<ScrcpyDeXSettings>(configFilePath);
 
+            _diagnosticLog.MinimumLevel = ProcessLogLevel.Trace;
+
             LogEntries = new BoundedRingBuffer<ProcessLogEntry>(
-                maxCapacity: 500,
+                maxCapacity: 2000,
                 dispatcherInvoke: action => Dispatcher.UIThread.Post(action));
 
             _deviceTracker = new AdbDeviceTracker();
@@ -763,6 +955,7 @@ namespace ScrcpyDex.App.ViewModels
             _stateMachine.StateChanged += OnStateMachineStateChanged;
             _executionService.StreamingStarted += OnExecutionStreamingStarted;
             _executionService.ProcessExited += OnExecutionProcessExited;
+            _executionService.SessionStopped += OnExecutionSessionStopped;
             _executionService.ErrorOccurred += OnExecutionErrorOccurred;
             _executionService.LogReceived += OnExecutionLogReceived;
             _wirelessPairingService.StateChanged += OnWirelessPairingStateChanged;
@@ -793,8 +986,12 @@ namespace ScrcpyDex.App.ViewModels
             // Initial language synchronization
             SetLanguageInternal(LocalizationManager.Instance.CurrentCulture.Name);
 
-            // Initial log banner
-            LogEntries.Push(new ProcessLogEntry(DateTime.Now, "ScrcpyDeX client initialized. Ready.", false));
+            // Initial log banner & HID hardware detection
+            AppendDiagnosticLog(
+                $"ScrcpyDeX application initialized (PID {Environment.ProcessId}). Main dashboard ready.",
+                ProcessLogLevel.Success,
+                LogCategory.Application);
+            RefreshPhysicalInputInventory(logResults: true);
 
             // Load saved settings asynchronously
             _ = Task.Run(async () =>
@@ -896,14 +1093,31 @@ namespace ScrcpyDex.App.ViewModels
                 SelectedCodec = settings.Display.Codec;
             }
 
+            InputEnabled = settings.Input.Enabled;
+            string normalizedKeyboard = ScrcpyExecutionService.NormalizeKeyboardDriver(settings.Input.KeyboardDriver);
+            SelectedKeyboardMode = normalizedKeyboard switch
+            {
+                "uhid" => AvailableKeyboardModes[1],
+                "sdk" => AvailableKeyboardModes[2],
+                "aoa" => AvailableKeyboardModes[3],
+                "disabled" => AvailableKeyboardModes[4],
+                _ => AvailableKeyboardModes[0]
+            };
+
             string normalizedMouse = ScrcpyExecutionService.NormalizeMouseDriver(settings.Input.MouseDriver);
             SelectedInputMode = normalizedMouse switch
             {
-                "sdk" => AvailableInputModes[1],
-                "aoa" => AvailableInputModes[2],
-                "disabled" => AvailableInputModes[3],
+                "uhid" => AvailableInputModes[1],
+                "sdk" => AvailableInputModes[2],
+                "aoa" => AvailableInputModes[3],
+                "disabled" => AvailableInputModes[4],
                 _ => AvailableInputModes[0]
             };
+            SelectedReleaseKey = AvailableReleaseKeys.FirstOrDefault(k =>
+                k.Equals(settings.Input.ReleaseKey, StringComparison.OrdinalIgnoreCase)) ?? AvailableReleaseKeys[0];
+            MouseSensitivity = Math.Clamp(settings.Input.MouseSensitivity, 0.25, 3.0);
+            ScrollSensitivity = Math.Clamp(settings.Input.ScrollSensitivity, 0.25, 3.0);
+            RestoreInputOnReconnect = settings.Input.RestoreInputOnReconnect;
             ForwardShortcuts = settings.Input.ForwardShortcuts;
             StayAwake = settings.Device.StayAwake;
             TurnScreenOff = settings.Device.TurnScreenOff;
@@ -987,6 +1201,8 @@ namespace ScrcpyDex.App.ViewModels
 
         private string ResolveEffectiveMouseDriver() => ScrcpyExecutionService.NormalizeMouseDriver(SelectedInputMode);
 
+        private string ResolveEffectiveKeyboardDriver() => ScrcpyExecutionService.NormalizeKeyboardDriver(SelectedKeyboardMode);
+
         private async Task SaveCurrentSettingsAsync()
         {
             try
@@ -995,8 +1211,14 @@ namespace ScrcpyDex.App.ViewModels
                 settings.Version = "2.0";
                 settings.Language = CurrentLanguage;
                 settings.Display = BuildDisplaySection();
+                settings.Input.Enabled = InputEnabled;
+                settings.Input.KeyboardDriver = ResolveEffectiveKeyboardDriver();
                 settings.Input.MouseDriver = ResolveEffectiveMouseDriver();
+                settings.Input.ReleaseKey = SelectedReleaseKey;
+                settings.Input.MouseSensitivity = Math.Clamp(MouseSensitivity, 0.25, 3.0);
+                settings.Input.ScrollSensitivity = Math.Clamp(ScrollSensitivity, 0.25, 3.0);
                 settings.Input.ForwardShortcuts = ForwardShortcuts;
+                settings.Input.RestoreInputOnReconnect = RestoreInputOnReconnect;
                 settings.Audio.Enabled = LowLatencyAudio;
                 settings.Device.StayAwake = StayAwake;
                 settings.Device.TurnScreenOff = TurnScreenOff;
@@ -1020,6 +1242,10 @@ namespace ScrcpyDex.App.ViewModels
             _adbService.ConfigurePaths(adbFound ? resolvedAdb : AdbPath, effectiveScrcpy);
             _deviceTracker.ConfigurePaths(adbFound ? resolvedAdb : AdbPath, effectiveScrcpy);
 
+            string? adbVersion = adbFound
+                ? await _adbService.GetAdbVersionAsync().ConfigureAwait(false)
+                : null;
+
             var doctorReport = EnvironmentDoctorService.Instance.RunCrossPlatformChecks(
                 effectiveScrcpy,
                 adbFound ? resolvedAdb : AdbPath);
@@ -1038,6 +1264,11 @@ namespace ScrcpyDex.App.ViewModels
                     AdbPath = resolvedAdb;
                 }
 
+                DiagAdbStatus = adbFound ? "Ready" : "Missing";
+                DiagAdbVersion = !string.IsNullOrWhiteSpace(adbVersion) ? adbVersion : "--";
+                DiagAdbProcessStatus = adbFound ? "Tracker Active" : "Unavailable";
+                DiagScrcpyProcessStatus = scrcpyFound ? "Ready (Stopped)" : "Missing Binary";
+
                 ApplyDiagnosticReport(doctorReport);
 
                 if (!scrcpyFound)
@@ -1047,7 +1278,10 @@ namespace ScrcpyDex.App.ViewModels
                     {
                         SessionStatusText = StatusWarning;
                     }
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, "Warning: scrcpy binary was not found. Please configure its location using the 'Scrcpy' button in the title bar.", ProcessLogLevel.Warning));
+                    AppendDiagnosticLog(
+                        "scrcpy binary was not found. Please configure its location using the 'Scrcpy' button in the title bar.",
+                        ProcessLogLevel.Warning,
+                        LogCategory.Scrcpy);
                 }
                 else if (!adbFound)
                 {
@@ -1056,11 +1290,19 @@ namespace ScrcpyDex.App.ViewModels
                     {
                         SessionStatusText = StatusWarning;
                     }
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, "Warning: adb binary was not found in PATH or alongside scrcpy. Please ensure Android platform-tools (adb) are installed.", ProcessLogLevel.Warning));
+                    AppendDiagnosticLog(
+                        "adb binary was not found in PATH or alongside scrcpy. Please ensure Android platform-tools (adb) are installed.",
+                        ProcessLogLevel.Warning,
+                        LogCategory.Adb);
                 }
                 else
                 {
                     StatusWarning = null;
+                    AppendDiagnosticLog(
+                        $"Binaries verified — scrcpy: {resolvedScrcpy} | adb: {resolvedAdb}" +
+                        (!string.IsNullOrWhiteSpace(adbVersion) ? $" ({adbVersion})" : string.Empty),
+                        ProcessLogLevel.Success,
+                        LogCategory.Diagnostics);
                 }
             });
         }
@@ -1298,9 +1540,26 @@ namespace ScrcpyDex.App.ViewModels
             string recParam = IsRecording ? $"--record=\"DeX_Recording_{DateTime.Now:yyyyMMdd_HHmmss}.mp4\" " : "";
             string screenOffParam = TurnScreenOff ? "--turn-screen-off " : "";
             string stayAwakeParam = StayAwake ? "--stay-awake " : "";
-            string mouseDriver = ResolveEffectiveMouseDriver();
-            string mouseParam = mouseDriver == "disabled" ? "--no-mouse " : $"--mouse={mouseDriver} ";
-            string kbdParam = ForwardShortcuts ? "--keyboard=uhid " : "";
+            string inputParams;
+            if (!InputEnabled)
+            {
+                inputParams = "--no-control ";
+            }
+            else
+            {
+                string mouseDriver = ResolveEffectiveMouseDriver();
+                string resolvedMouse = mouseDriver == "auto" ? "uhid" : mouseDriver;
+                string mouseParam = resolvedMouse == "disabled" ? "--no-mouse " : $"--mouse={resolvedMouse} --mouse-bind=++++:bhsn ";
+
+                string keyboardDriver = ResolveEffectiveKeyboardDriver();
+                string resolvedKbd = keyboardDriver == "auto" ? "uhid" : keyboardDriver;
+                string kbdParam = $"--keyboard={resolvedKbd} ";
+
+                string shortcutMod = ScrcpyExecutionService.NormalizeShortcutMod(SelectedReleaseKey, ForwardShortcuts);
+                string modParam = !string.IsNullOrWhiteSpace(shortcutMod) ? $"--shortcut-mod={shortcutMod} " : "";
+
+                inputParams = $"{mouseParam}{kbdParam}{modParam}";
+            }
             string fsParam = Fullscreen ? "--fullscreen " : "";
 
             string effectiveDriver = ResolveEffectiveRenderDriver();
@@ -1308,7 +1567,7 @@ namespace ScrcpyDex.App.ViewModels
                 ? ""
                 : $"--render-driver={(effectiveDriver == "auto" ? "opengl" : effectiveDriver)} ";
 
-            return $"scrcpy {targetSerial}--video-codec={SelectedCodec} {resParam}-b {BitrateMbps}M --max-fps={SelectedFps} {driverParam}{mouseParam}{kbdParam}{screenOffParam}{stayAwakeParam}{fsParam}{recParam}--window-title=\"ScrcpyDeX\"".Replace("  ", " ").Trim();
+            return $"scrcpy {targetSerial}--video-codec={SelectedCodec} {resParam}-b {BitrateMbps}M --max-fps={SelectedFps} {driverParam}{inputParams}{screenOffParam}{stayAwakeParam}{fsParam}{recParam}--window-title=\"ScrcpyDeX\"".Replace("  ", " ").Trim();
         }
 
         private string ResolveEffectiveRenderDriver()
@@ -1343,7 +1602,30 @@ namespace ScrcpyDex.App.ViewModels
                 }
                 ConnectionState = e.CurrentState;
                 SessionStatusText = $"{e.CurrentState}: {e.Message ?? GetDefaultStateMessage(e.CurrentState)}";
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"State transition: {e.PreviousState} -> {e.CurrentState} ({e.Trigger})", false));
+                DiagSessionLifecycleState = e.CurrentState.ToString();
+
+                if (e.CurrentState == SessionState.Idle)
+                {
+                    DiagStreamingStatus = "Idle";
+                    DiagScrcpyProcessStatus = IsScrcpyDetected ? "Ready (Stopped)" : "Missing Binary";
+                }
+                else if (e.CurrentState == SessionState.StreamingActive)
+                {
+                    DiagStreamingStatus = "Active";
+                }
+                else if (e.CurrentState == SessionState.Teardown)
+                {
+                    DiagStreamingStatus = "Stopping...";
+                }
+
+                var level = e.CurrentState == SessionState.Error
+                    ? ProcessLogLevel.Error
+                    : (e.CurrentState == SessionState.StreamingActive ? ProcessLogLevel.Success : ProcessLogLevel.Info);
+
+                AppendDiagnosticLog(
+                    $"State transition: {e.PreviousState} -> {e.CurrentState} ({e.Trigger})",
+                    level,
+                    LogCategory.Session);
             });
         }
 
@@ -1361,19 +1643,75 @@ namespace ScrcpyDex.App.ViewModels
 
         private void OnExecutionStreamingStarted(object? sender, EventArgs e)
         {
+            Dispatcher.UIThread.Post(() =>
+            {
+                UpdateExecutionDiagnosticsFromService();
+                AppendDiagnosticLog(
+                    $"Streaming initialized (Keyboard={_executionService.ActiveKeyboardTransport}, Mouse={_executionService.ActiveMouseTransport}, UHID={_executionService.UhidInitializationStatus}, Startup={_executionService.LastStartupDurationMs:0} ms).",
+                    ProcessLogLevel.Success,
+                    LogCategory.Scrcpy);
+            });
             _ = _stateMachine.FireAsync(SessionTrigger.StreamingStarted, "scrcpy rendering active");
+        }
+
+        private void OnExecutionSessionStopped(object? sender, SessionShutdownReason reason)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                DiagLastShutdownReason = reason.ToString();
+                DiagScrcpyProcessStatus = "Stopped";
+                DiagStreamingStatus = "Idle";
+                if (_executionService.LastShutdownDurationMs > 0)
+                {
+                    DiagProcessTiming = $"Start: {_executionService.LastStartupDurationMs:0} ms | Stop: {_executionService.LastShutdownDurationMs:0} ms";
+                }
+                AppendDiagnosticLog(
+                    $"Session stopped cleanly (Reason: {reason}, ExitCode: {_executionService.LastExitCode?.ToString() ?? "N/A"}, Teardown: {_executionService.LastShutdownDurationMs:0} ms).",
+                    ProcessLogLevel.Success,
+                    LogCategory.Session);
+            });
         }
 
         private void OnExecutionProcessExited(object? sender, int exitCode)
         {
+            bool deviceGone = SelectedDevice != null && !DeviceList.Any(d =>
+                string.Equals(d.Serial, SelectedDevice.Serial, StringComparison.OrdinalIgnoreCase) && d.IsConnected);
+
+            SessionShutdownReason reason = _userInitiatedStop
+                ? SessionShutdownReason.UserStop
+                : (deviceGone
+                    ? SessionShutdownReason.DeviceDisconnected
+                    : (exitCode == 0 ? SessionShutdownReason.UserStop : SessionShutdownReason.UnexpectedProcessTermination));
+
+            bool unexpectedDrop = !_userInitiatedStop &&
+                (exitCode != 0 || !string.IsNullOrWhiteSpace(_pendingUnplugWirelessSerial));
+            if (unexpectedDrop && RestoreInputOnReconnect && SelectedDevice != null)
+            {
+                _reconnectHardwareSerial = !string.IsNullOrWhiteSpace(SelectedDevice.HardwareSerial)
+                    ? SelectedDevice.HardwareSerial
+                    : SelectedDevice.Serial;
+                _pendingAutoReconnect = true;
+            }
+
             Dispatcher.UIThread.Post(() =>
             {
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"scrcpy window closed (exit code: {exitCode})", exitCode != 0));
+                DiagLastShutdownReason = reason.ToString();
+                DiagScrcpyProcessStatus = $"Exited ({exitCode})";
+                DiagStreamingStatus = "Idle";
+
+                var level = (exitCode == 0 || _userInitiatedStop)
+                    ? ProcessLogLevel.Info
+                    : (deviceGone ? ProcessLogLevel.Warning : ProcessLogLevel.Error);
+
+                AppendDiagnosticLog(
+                    $"scrcpy process exited (exit code: {exitCode}, reason: {reason})",
+                    level,
+                    LogCategory.Session);
             });
 
             _ = Task.Run(async () =>
             {
-                await PerformFullTeardownAsync($"scrcpy window closed ({exitCode})").ConfigureAwait(false);
+                await PerformFullTeardownAsync($"scrcpy window closed ({exitCode})", reason).ConfigureAwait(false);
             });
         }
 
@@ -1395,7 +1733,13 @@ namespace ScrcpyDex.App.ViewModels
                     LastSessionError = error;
                 }
                 IsCriticalErrorDismissed = false;
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Execution error: {error}", true));
+                if (error.Contains("keyboard", StringComparison.OrdinalIgnoreCase) ||
+                    error.Contains("mouse", StringComparison.OrdinalIgnoreCase) ||
+                    error.Contains("uhid", StringComparison.OrdinalIgnoreCase))
+                {
+                    DiagInputErrorCount++;
+                }
+                AppendDiagnosticLog($"Execution error: {error}", ProcessLogLevel.Error, LogCategory.Scrcpy);
             });
             _ = _stateMachine.FireAsync(SessionTrigger.ErrorOccurred, error);
         }
@@ -1403,6 +1747,30 @@ namespace ScrcpyDex.App.ViewModels
         private void OnExecutionLogReceived(object? sender, ProcessLogEntry entry)
         {
             LogEntries.Push(entry);
+            _diagnosticLog.Record(entry);
+
+            // Inspect scrcpy output for live diagnostics updates (renderer, decoder, UHID / SDK transport)
+            string text = entry.Text;
+            if (text.Contains("Renderer:", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Texture:", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Decoder:", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("UHID", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("fallback", StringComparison.OrdinalIgnoreCase))
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (text.Contains("Renderer:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int idx = text.IndexOf("Renderer:", StringComparison.OrdinalIgnoreCase);
+                        DiagRendererName = text[(idx + 9)..].Trim();
+                    }
+                    else if (text.Contains("Decoder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        DiagDecoderName = text.Trim();
+                    }
+                    UpdateExecutionDiagnosticsFromService();
+                });
+            }
         }
 
         private void OnDeviceTrackerDevicesChanged(object? sender, IReadOnlyList<DeviceInfo> devices)
@@ -1431,6 +1799,7 @@ namespace ScrcpyDex.App.ViewModels
 
             if (rawDevices.Count == 0)
             {
+                bool hadDevices = DeviceList.Count > 0;
                 DeviceList.Clear();
                 SelectedDevice = null;
                 UpdateDeviceImage(null);
@@ -1439,6 +1808,13 @@ namespace ScrcpyDex.App.ViewModels
                 EstimatedLatencyMs = "--";
                 UsbLinkSpeed = "--";
                 HardwareModel = "--";
+                DiagDeviceStatus = "Disconnected";
+                DiagUsbStatus = "Inactive";
+                DiagWirelessStatus = "Inactive";
+                if (hadDevices)
+                {
+                    AppendDiagnosticLog("All ADB devices disconnected.", ProcessLogLevel.Warning, LogCategory.Adb);
+                }
                 SessionStatusText = !string.IsNullOrWhiteSpace(StatusWarning)
                     ? StatusWarning
                     : LocalizationManager.Instance.GetString("Status_NoDevicesDetected");
@@ -1457,8 +1833,9 @@ namespace ScrcpyDex.App.ViewModels
                 {
                     _hardwareSerialCache[d.Serial] = d.HardwareSerial;
                 }
-                if (string.Equals(d.Serial, _pendingUnplugWirelessSerial, StringComparison.OrdinalIgnoreCase) &&
-                    !_pendingUnplugUsedLegacyTcpIp)
+                if (_knownTlsSerials.ContainsKey(d.Serial) ||
+                    (string.Equals(d.Serial, _pendingUnplugWirelessSerial, StringComparison.OrdinalIgnoreCase) &&
+                     !_pendingUnplugUsedLegacyTcpIp))
                 {
                     d.IsTlsWireless = true;
                 }
@@ -1497,7 +1874,12 @@ namespace ScrcpyDex.App.ViewModels
             {
                 if (!filteredDevices.Any(d => d.Serial == DeviceList[i].Serial))
                 {
+                    var removed = DeviceList[i];
                     DeviceList.RemoveAt(i);
+                    AppendDiagnosticLog(
+                        $"Device disconnected: {removed.MarketingName} ({LogRedactor.Redact(removed.Serial)}) [{(removed.IsUsb ? "USB" : "Wireless")}]",
+                        ProcessLogLevel.Warning,
+                        LogCategory.Adb);
                 }
             }
 
@@ -1507,6 +1889,10 @@ namespace ScrcpyDex.App.ViewModels
                 if (existing == null)
                 {
                     DeviceList.Add(d);
+                    AppendDiagnosticLog(
+                        $"Device detected: {d.MarketingName} ({LogRedactor.Redact(d.Serial)}) [{(d.IsUsb ? "USB" : "Wireless")}] State={d.State}",
+                        d.IsConnected ? ProcessLogLevel.Success : ProcessLogLevel.Info,
+                        LogCategory.Adb);
                 }
                 else
                 {
@@ -1534,6 +1920,14 @@ namespace ScrcpyDex.App.ViewModels
 
             SelectedDevice = matched ?? DeviceList.FirstOrDefault();
             UpdateDeviceImage(SelectedDevice);
+
+            DiagDeviceStatus = SelectedDevice != null && SelectedDevice.IsConnected
+                ? $"{SelectedDevice.MarketingName} (Display {(SelectedDevice.DeXDisplayId >= 0 ? SelectedDevice.DeXDisplayId.ToString() : "auto")})"
+                : "Disconnected";
+            DiagUsbStatus = DeviceList.Any(d => d.IsConnected && d.IsUsb) ? "Connected (USB)" : "Inactive";
+            DiagWirelessStatus = DeviceList.Any(d => d.IsConnected && d.IsWireless)
+                ? (DeviceList.Any(d => d.IsConnected && d.IsTlsWireless) ? "Connected (TLS Wi-Fi)" : "Connected (TCP/IP Wi-Fi)")
+                : "Inactive";
             OnPropertyChanged(nameof(ShowWifiTransitionButton));
             OnPropertyChanged(nameof(CanSwitchToWireless));
             OnPropertyChanged(nameof(RescanButtonWidth));
@@ -1546,6 +1940,27 @@ namespace ScrcpyDex.App.ViewModels
             {
                 _hasCompletedInitialScan = true;
                 SessionStatusText = string.Format(LocalizationManager.Instance.GetString("Status_FoundDevices"), DeviceList.Count);
+            }
+
+            // Restore DeX session and input settings automatically when a previously dropped device reconnects
+            if (_pendingAutoReconnect &&
+                RestoreInputOnReconnect &&
+                ConnectionState == SessionState.Idle &&
+                !string.IsNullOrWhiteSpace(_reconnectHardwareSerial))
+            {
+                var reconnected = DeviceList.FirstOrDefault(d =>
+                    d.IsConnected &&
+                    (string.Equals(d.HardwareSerial, _reconnectHardwareSerial, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(d.Serial, _reconnectHardwareSerial, StringComparison.OrdinalIgnoreCase)));
+
+                if (reconnected != null)
+                {
+                    _pendingAutoReconnect = false;
+                    _reconnectHardwareSerial = null;
+                    SelectedDevice = reconnected;
+                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Device {reconnected.Model} reconnected. Restoring DeX session and input settings...", false));
+                    _ = Task.Run(async () => await StartSessionAsync().ConfigureAwait(false));
+                }
             }
 
             _ = Task.Run(async () =>
@@ -1798,16 +2213,24 @@ namespace ScrcpyDex.App.ViewModels
         public async Task SwitchToWirelessAsync()
         {
             var device = SelectedDevice;
-            if (device == null || !device.IsUsb)
+            if (device == null || !device.IsUsb || IsSwitchingToWireless)
             {
                 return;
             }
 
             string usbSerial = device.Serial;
+            string hardwareIdentity = !string.IsNullOrWhiteSpace(device.HardwareSerial)
+                ? device.HardwareSerial
+                : usbSerial;
+            bool wasStreamingOnUsb = IsStreaming;
+
             IsSwitchingToWireless = true;
             StopWirelessPairing();
             SessionStatusText = LocalizationManager.Instance.GetString("Status_SwitchingToWifi");
-            LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Switching ADB connection for {usbSerial} from USB to Wi-Fi (preferring native TLS)...", false));
+            AppendDiagnosticLog(
+                $"Switching ADB connection for {usbSerial} from USB to Wi-Fi (preferring native TLS; active USB session preserved)...",
+                ProcessLogLevel.Info,
+                LogCategory.Adb);
 
             try
             {
@@ -1816,7 +2239,11 @@ namespace ScrcpyDex.App.ViewModels
                 {
                     if (!string.IsNullOrWhiteSpace(result.TargetSerial))
                     {
-                        _hardwareSerialCache[result.TargetSerial] = usbSerial;
+                        _hardwareSerialCache[result.TargetSerial] = hardwareIdentity;
+                        if (result.IsTls)
+                        {
+                            _knownTlsSerials[result.TargetSerial] = 1;
+                        }
                     }
 
                     await Dispatcher.UIThread.InvokeAsync(() =>
@@ -1839,12 +2266,21 @@ namespace ScrcpyDex.App.ViewModels
                             if (wirelessTarget != null)
                             {
                                 wirelessTarget.IsTlsWireless = result.IsTls;
+                                if (string.IsNullOrWhiteSpace(wirelessTarget.HardwareSerial))
+                                {
+                                    wirelessTarget.HardwareSerial = hardwareIdentity;
+                                }
                                 SelectedDevice = wirelessTarget;
                                 UpdateDeviceImage(wirelessTarget);
                             }
                         }
                         SessionStatusText = result.Message;
-                        LogEntries.Push(new ProcessLogEntry(DateTime.Now, result.Message, false));
+                        AppendDiagnosticLog(
+                            wasStreamingOnUsb && result.IsTls
+                                ? $"{result.Message} Active USB DeX session preserved; seamless wireless handoff armed when USB is unplugged."
+                                : result.Message,
+                            ProcessLogLevel.Success,
+                            LogCategory.Adb);
                     });
                 }
                 else
@@ -1854,7 +2290,10 @@ namespace ScrcpyDex.App.ViewModels
                         LastSessionError = result.Message;
                         IsCriticalErrorDismissed = false;
                         SessionStatusText = result.Message;
-                        LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Wi-Fi transition failed: {result.Message}", true));
+                        AppendDiagnosticLog(
+                            $"Wi-Fi transition failed (USB connection preserved): {result.Message}",
+                            ProcessLogLevel.Error,
+                            LogCategory.Adb);
                     });
                 }
             }
@@ -1865,7 +2304,7 @@ namespace ScrcpyDex.App.ViewModels
                     LastSessionError = ex.Message;
                     IsCriticalErrorDismissed = false;
                     SessionStatusText = ex.Message;
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Wi-Fi transition error: {ex.Message}", true));
+                    AppendDiagnosticLog($"Wi-Fi transition error (USB connection preserved): {ex.Message}", ProcessLogLevel.Error, LogCategory.Adb);
                 });
             }
             finally
@@ -2119,7 +2558,26 @@ namespace ScrcpyDex.App.ViewModels
 
                 string? renderDriver = ResolveEffectiveRenderDriver();
 
-                // Step 3: Build DisplayConfig and start scrcpy
+                // Step 3: Apply Android pointer speed if sensitivity differs from 1.0x
+                _savedPointerSpeed = null;
+                _pointerSpeedDeviceSerial = null;
+                if (InputEnabled && Math.Abs(MouseSensitivity - 1.0) >= 0.05)
+                {
+                    try
+                    {
+                        _savedPointerSpeed = await _adbService.GetPointerSpeedAsync(SelectedDevice.Serial).ConfigureAwait(false);
+                        int targetSpeed = AdbService.MapSensitivityToAndroidPointerSpeed(MouseSensitivity);
+                        if (await _adbService.SetPointerSpeedAsync(SelectedDevice.Serial, targetSpeed).ConfigureAwait(false))
+                        {
+                            _pointerSpeedDeviceSerial = SelectedDevice.Serial;
+                            LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Applied device pointer speed: {targetSpeed} (sensitivity {MouseSensitivity:0.00}x)", false));
+                        }
+                    }
+                    catch { }
+                }
+
+                // Step 4: Build DisplayConfig and start scrcpy
+                _userInitiatedStop = false;
                 var displayConfig = new DisplayConfig
                 {
                     Resolution = SelectedResolution,
@@ -2130,26 +2588,40 @@ namespace ScrcpyDex.App.ViewModels
                     Bitrate = BitrateMbps * 1_000_000,
                     Codec = SelectedCodec,
                     WindowMode = Fullscreen ? "fullscreen" : "normal",
+                    InputEnabled = InputEnabled,
+                    KeyboardDriver = ResolveEffectiveKeyboardDriver(),
                     MouseDriver = ResolveEffectiveMouseDriver(),
+                    ReleaseKey = SelectedReleaseKey,
+                    MouseSensitivity = Math.Clamp(MouseSensitivity, 0.25, 3.0),
+                    ScrollSensitivity = Math.Clamp(ScrollSensitivity, 0.25, 3.0),
                     StayAwake = StayAwake,
                     TurnScreenOff = TurnScreenOff,
                     RecordFile = recordFile,
                     ForwardShortcuts = ForwardShortcuts,
+                    RestoreInputOnReconnect = RestoreInputOnReconnect,
                     AudioEnabled = LowLatencyAudio && !SelectedAudioCodec.Equals("Disabled", StringComparison.OrdinalIgnoreCase),
                     RenderDriver = renderDriver
                 };
 
                 bool execOk = await _executionService.StartAsync(displayConfig, SelectedDevice.Serial, effectiveDisplayId).ConfigureAwait(false);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    UpdateExecutionDiagnosticsFromService();
+                    DiagScrcpyProcessStatus = _executionService.IsRunning
+                        ? $"Running (PID {_executionService.CurrentProcessId})"
+                        : "Exited";
+                    DiagProcessTiming = $"Start: {_executionService.LastStartupDurationMs:0} ms";
+                });
                 if (!execOk)
                 {
                     string errMsg = "scrcpy launch failed or exited prematurely.";
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, errMsg, true));
+                    AppendDiagnosticLog(errMsg, ProcessLogLevel.Error, LogCategory.Session);
                     await _stateMachine.FireAsync(SessionTrigger.ErrorOccurred, errMsg).ConfigureAwait(false);
                 }
             }
             catch (Exception ex)
             {
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Exception starting session: {ex.Message}", true));
+                AppendDiagnosticLog($"Exception starting session: {ex.Message}\n{ex}", ProcessLogLevel.Critical, LogCategory.Session);
                 await _stateMachine.FireAsync(SessionTrigger.ErrorOccurred, ex.Message).ConfigureAwait(false);
             }
             finally
@@ -2161,24 +2633,45 @@ namespace ScrcpyDex.App.ViewModels
         [RelayCommand]
         public async Task StopSessionAsync()
         {
-            await PerformFullTeardownAsync("User requested session stop").ConfigureAwait(false);
+            _userInitiatedStop = true;
+            _pendingAutoReconnect = false;
+            _reconnectHardwareSerial = null;
+            await PerformFullTeardownAsync("User requested session stop", SessionShutdownReason.UserStop).ConfigureAwait(false);
         }
 
-        private async Task PerformFullTeardownAsync(string reason)
+        private async Task PerformFullTeardownAsync(string reason, SessionShutdownReason shutdownReason = SessionShutdownReason.UserStop)
         {
             await _sessionLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Teardown sequence initiated: {reason}", false));
+                AppendDiagnosticLog(
+                    $"Teardown sequence initiated: {reason} (ShutdownReason: {shutdownReason})",
+                    ProcessLogLevel.Info,
+                    LogCategory.Session);
                 if (_stateMachine.CurrentState != SessionState.Idle && _stateMachine.CurrentState != SessionState.Teardown)
                 {
                     await _stateMachine.FireAsync(SessionTrigger.UserStop, reason).ConfigureAwait(false);
                 }
 
                 // Step 1: Terminate PC-side scrcpy process cleanly, fallback to kill
-                await _executionService.StopAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                await _executionService.StopAsync(TimeSpan.FromSeconds(2), shutdownReason).ConfigureAwait(false);
 
-                // Step 2: Unregister virtual display and reset server on phone via ADB
+                // Step 2: Restore Android pointer speed if modified for this session
+                if (_savedPointerSpeed.HasValue && !string.IsNullOrWhiteSpace(_pointerSpeedDeviceSerial))
+                {
+                    try
+                    {
+                        await _adbService.SetPointerSpeedAsync(_pointerSpeedDeviceSerial, _savedPointerSpeed.Value).ConfigureAwait(false);
+                    }
+                    catch { }
+                    finally
+                    {
+                        _savedPointerSpeed = null;
+                        _pointerSpeedDeviceSerial = null;
+                    }
+                }
+
+                // Step 3: Unregister virtual display and reset server on phone via ADB
                 string? serial = SelectedDevice?.Serial;
                 bool isDex = SelectedDevice?.IsDexSupported ?? false;
                 if (!string.IsNullOrWhiteSpace(serial) && isDex)
@@ -2186,14 +2679,21 @@ namespace ScrcpyDex.App.ViewModels
                     await _adbService.StopDeXSessionAsync(serial).ConfigureAwait(false);
                 }
 
-                // Step 3: Reset state machine to Idle
+                // Step 4: Reset state machine to Idle (never terminate MainWindow / host process)
                 await _stateMachine.FireAsync(SessionTrigger.Reset, "Teardown completed cleanly").ConfigureAwait(false);
-                string stoppedMsg = isDex ? "DeX session fully stopped. Display restored to mobile." : "Screen mirroring session stopped.";
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, stoppedMsg, false));
+                string stoppedMsg = isDex
+                    ? "DeX session stopped cleanly. Mobile display restored and ScrcpyDeX host remains active."
+                    : "Screen mirroring session stopped cleanly. ScrcpyDeX host remains active.";
+                AppendDiagnosticLog(stoppedMsg, ProcessLogLevel.Success, LogCategory.Session);
+
+                if (_pendingAutoReconnect && RestoreInputOnReconnect && !string.IsNullOrWhiteSpace(_reconnectHardwareSerial))
+                {
+                    _ = Task.Run(async () => await RefreshDevicesAsync().ConfigureAwait(false));
+                }
             }
             catch (Exception ex)
             {
-                LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Error during session teardown: {ex.Message}", true));
+                AppendDiagnosticLog($"Error during session teardown: {ex.Message}\n{ex}", ProcessLogLevel.Error, LogCategory.Session);
                 await _stateMachine.FireAsync(SessionTrigger.Reset, "Teardown error fallback").ConfigureAwait(false);
             }
             finally
@@ -2330,7 +2830,8 @@ namespace ScrcpyDex.App.ViewModels
         public void ClearLogs()
         {
             LogEntries.ClearAll();
-            LogEntries.Push(new ProcessLogEntry(DateTime.Now, "Terminal logs cleared.", false));
+            _diagnosticLog.Clear();
+            AppendDiagnosticLog("Terminal logs cleared.", ProcessLogLevel.Info, LogCategory.Application);
         }
 
         [RelayCommand]
@@ -2344,10 +2845,11 @@ namespace ScrcpyDex.App.ViewModels
                 }
 
                 var sb = new System.Text.StringBuilder();
+                var serials = BuildKnownSerialsForRedaction();
                 foreach (var entry in LogEntries)
                 {
-                    var prefix = entry.IsError ? "[ERR] " : (entry.IsWarning ? "[WARN] " : "");
-                    sb.AppendLine($"[{entry.Timestamp:HH:mm:ss}] {prefix}{entry.Text}");
+                    string formatted = entry.ToString();
+                    sb.AppendLine(RedactSensitiveLogs ? LogRedactor.Redact(formatted, serials) : formatted);
                 }
                 string allLogs = sb.ToString();
 
@@ -2359,7 +2861,7 @@ namespace ScrcpyDex.App.ViewModels
                         await clipboard.SetTextAsync(allLogs).ConfigureAwait(false);
                         await Dispatcher.UIThread.InvokeAsync(() =>
                         {
-                            LogEntries.Push(new ProcessLogEntry(DateTime.Now, "Terminal logs copied to clipboard.", false));
+                            AppendDiagnosticLog("Complete logs copied to clipboard (privacy redaction applied).", ProcessLogLevel.Success, LogCategory.Application);
                         });
                         return;
                     }
@@ -2367,16 +2869,273 @@ namespace ScrcpyDex.App.ViewModels
 
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, "Clipboard is not available.", ProcessLogLevel.Warning));
+                    AppendDiagnosticLog("Clipboard is not available.", ProcessLogLevel.Warning, LogCategory.Application);
                 });
             }
             catch (Exception ex)
             {
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    LogEntries.Push(new ProcessLogEntry(DateTime.Now, $"Failed to copy terminal logs: {ex.Message}", true));
+                    AppendDiagnosticLog($"Failed to copy terminal logs: {ex.Message}", ProcessLogLevel.Error, LogCategory.Application);
                 });
             }
+        }
+
+        public async Task CopySelectedLogsAsync(string? selectedText)
+        {
+            if (string.IsNullOrWhiteSpace(selectedText))
+            {
+                await CopyTerminalLogsAsync().ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop && desktop.MainWindow != null)
+                {
+                    var clipboard = desktop.MainWindow.Clipboard;
+                    if (clipboard != null)
+                    {
+                        string textToCopy = RedactSensitiveLogs
+                            ? LogRedactor.Redact(selectedText, BuildKnownSerialsForRedaction())
+                            : selectedText;
+                        await clipboard.SetTextAsync(textToCopy).ConfigureAwait(false);
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            AppendDiagnosticLog("Selected logs copied to clipboard.", ProcessLogLevel.Success, LogCategory.Application);
+                        });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    AppendDiagnosticLog($"Failed to copy selected logs: {ex.Message}", ProcessLogLevel.Error, LogCategory.Application);
+                });
+            }
+        }
+
+        [RelayCommand]
+        public Task ExportLogsTxtAsync() => ExportLogsAsync(isJson: false);
+
+        [RelayCommand]
+        public Task ExportLogsJsonAsync() => ExportLogsAsync(isJson: true);
+
+        private async Task ExportLogsAsync(bool isJson)
+        {
+            try
+            {
+                var serials = BuildKnownSerialsForRedaction();
+                var storageProvider = GetStorageProvider();
+                string? targetPath = null;
+
+                if (storageProvider != null)
+                {
+                    var options = new FilePickerSaveOptions
+                    {
+                        Title = isJson ? "Export Diagnostic Logs (JSON)" : "Export Diagnostic Logs (TXT)",
+                        SuggestedFileName = $"scrcpydex_diagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.{(isJson ? "json" : "log")}",
+                        DefaultExtension = isJson ? "json" : "log"
+                    };
+
+                    var file = await storageProvider.SaveFilePickerAsync(options).ConfigureAwait(false);
+                    targetPath = file?.TryGetLocalPath();
+                }
+
+                if (string.IsNullOrWhiteSpace(targetPath))
+                {
+                    string logDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "ScrcpyDeX",
+                        "Logs");
+                    targetPath = Path.Combine(logDir, $"scrcpydex_diagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.{(isJson ? "json" : "txt")}");
+                }
+
+                if (isJson)
+                {
+                    await _diagnosticLog.ExportToJsonAsync(targetPath, serials, RedactSensitiveLogs).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _diagnosticLog.ExportToTxtAsync(targetPath, serials, RedactSensitiveLogs).ConfigureAwait(false);
+                }
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    AppendDiagnosticLog($"Exported diagnostic logs to: {targetPath}", ProcessLogLevel.Success, LogCategory.Diagnostics);
+                });
+            }
+            catch (Exception ex)
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    AppendDiagnosticLog($"Failed to export logs: {ex.Message}", ProcessLogLevel.Error, LogCategory.Diagnostics);
+                });
+            }
+        }
+
+        [RelayCommand]
+        public async Task RunInputDiagnosticsTestAsync()
+        {
+            AppendDiagnosticLog("=== Input Hardware & Transport Diagnostic Test Started ===", ProcessLogLevel.Info, LogCategory.Diagnostics);
+            RefreshPhysicalInputInventory(logResults: true);
+
+            string kbdMode = ResolveEffectiveKeyboardDriver();
+            string mouseMode = ResolveEffectiveMouseDriver();
+            AppendDiagnosticLog(
+                $"Configured modes: Keyboard={kbdMode}, Mouse={mouseMode}, ForwardShortcuts={ForwardShortcuts}, InputEnabled={InputEnabled}",
+                ProcessLogLevel.Debug,
+                LogCategory.Diagnostics);
+
+            if (SelectedDevice != null && SelectedDevice.IsConnected)
+            {
+                var uhid = await _adbService.VerifyUhidInputDevicesAsync(SelectedDevice.Serial).ConfigureAwait(false);
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    DiagUhidStatus = uhid.Summary;
+                    var level = (uhid.KeyboardEnabled && uhid.MouseEnabled)
+                        ? ProcessLogLevel.Success
+                        : (uhid.KeyboardDetected || uhid.MouseDetected ? ProcessLogLevel.Warning : ProcessLogLevel.Info);
+                    AppendDiagnosticLog(
+                        $"Android dumpsys input check ({LogRedactor.Redact(SelectedDevice.Serial)}): {uhid.Summary}",
+                        level,
+                        LogCategory.Diagnostics);
+                });
+            }
+            else
+            {
+                AppendDiagnosticLog("Android dumpsys input check skipped (no ADB device currently connected).", ProcessLogLevel.Warning, LogCategory.Diagnostics);
+            }
+
+            UpdateExecutionDiagnosticsFromService();
+            AppendDiagnosticLog("=== Input Hardware & Transport Diagnostic Test Completed ===", ProcessLogLevel.Info, LogCategory.Diagnostics);
+        }
+
+        public void AppendDiagnosticLog(
+            string message,
+            ProcessLogLevel level = ProcessLogLevel.Info,
+            LogCategory category = LogCategory.General,
+            LogClockSource clockSource = LogClockSource.HostLocal)
+        {
+            var entry = new ProcessLogEntry(DateTimeOffset.Now, message, level, category, clockSource);
+            LogEntries.Push(entry);
+            _diagnosticLog.Record(entry);
+        }
+
+        public void RefreshPhysicalInputInventory(bool logResults = false)
+        {
+            var inv = InputDiagnosticsService.DetectPhysicalInputDevices();
+            string kbdSummary = inv.KeyboardCount > 0
+                ? $"{inv.KeyboardCount} detected ({string.Join(", ", inv.KeyboardNames.Take(2))})"
+                : "None detected";
+            string mouseSummary = inv.MouseCount > 0
+                ? $"{inv.MouseCount} detected ({string.Join(", ", inv.MouseNames.Take(2))})"
+                : "None detected";
+
+            DiagPhysicalKeyboardStatus = kbdSummary;
+            DiagPhysicalMouseStatus = mouseSummary;
+
+            if (logResults)
+            {
+                AppendDiagnosticLog(
+                    $"HID Inventory ({inv.DetectionSource}): Keyboards={kbdSummary} | Mice/Touchpads={mouseSummary}",
+                    (inv.KeyboardCount > 0 && inv.MouseCount > 0) ? ProcessLogLevel.Success : ProcessLogLevel.Warning,
+                    LogCategory.Diagnostics);
+            }
+        }
+
+        public void RecordUiKeyboardActivity(string? eventCategory = null)
+        {
+            DiagKeyboardEventCount++;
+            DiagLastKeyboardEventTime = DateTime.Now.ToString("HH:mm:ss.fff");
+            _diagnosticLog.RecordRateLimited(
+                "ui-keyboard-activity",
+                TimeSpan.FromSeconds(5),
+                $"MainWindow keyboard activity ({eventCategory ?? "key"}) active (events: {DiagKeyboardEventCount}, active transport: {DiagKeyboardTransport}).",
+                ProcessLogLevel.Trace,
+                LogCategory.InputKeyboard);
+        }
+
+        public void RecordUiMouseActivity(string? eventKind = null)
+        {
+            DiagMouseEventCount++;
+            DiagLastMouseEventTime = DateTime.Now.ToString("HH:mm:ss.fff");
+            _diagnosticLog.RecordRateLimited(
+                "ui-mouse-activity",
+                TimeSpan.FromSeconds(5),
+                $"MainWindow pointer activity ({eventKind ?? "pointer"}) active (events: {DiagMouseEventCount}, active transport: {DiagMouseTransport}).",
+                ProcessLogLevel.Trace,
+                LogCategory.InputMouse);
+        }
+
+        public void RecordUiFocusChanged(bool focused)
+        {
+            AppendDiagnosticLog(
+                focused
+                    ? "ScrcpyDeX host window acquired keyboard/pointer focus."
+                    : "ScrcpyDeX host window lost focus (scrcpy SDL window handles DeX input when focused).",
+                ProcessLogLevel.Trace,
+                LogCategory.Diagnostics);
+        }
+
+        public void ReportUnexpectedException(Exception ex, string source)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                AppendDiagnosticLog(
+                    $"Unhandled exception ({source}): {ex.Message}\n{ex.StackTrace}",
+                    ProcessLogLevel.Critical,
+                    LogCategory.Application);
+            });
+        }
+
+        public void RecordApplicationExit(int exitCode = 0)
+        {
+            try
+            {
+                AppendDiagnosticLog(
+                    $"ScrcpyDeX host application exiting (ExitCode: {exitCode}, ShutdownReason: {SessionShutdownReason.ApplicationExit}).",
+                    ProcessLogLevel.Info,
+                    LogCategory.Application);
+                _executionService.StopAsync(TimeSpan.FromSeconds(1), SessionShutdownReason.ApplicationExit)
+                    .ConfigureAwait(false)
+                    .GetAwaiter()
+                    .GetResult();
+            }
+            catch { }
+        }
+
+        private void UpdateExecutionDiagnosticsFromService()
+        {
+            DiagKeyboardTransport = _executionService.ActiveKeyboardTransport;
+            DiagMouseTransport = _executionService.ActiveMouseTransport;
+            DiagUhidStatus = _executionService.UhidInitializationStatus;
+            DiagSdkFallbackStatus = _executionService.SdkFallbackActive ? "Active (Fallback engaged)" : "Standby";
+            DiagInputForwardingState = InputEnabled
+                ? (_executionService.IsRunning ? "Forwarding via scrcpy" : "Ready")
+                : "Disabled in Settings";
+            DiagLastShutdownReason = _executionService.LastShutdownReason.ToString();
+            if (_executionService.LastStartupDurationMs > 0 || _executionService.LastShutdownDurationMs > 0)
+            {
+                DiagProcessTiming = $"Start: {_executionService.LastStartupDurationMs:0} ms | Stop: {_executionService.LastShutdownDurationMs:0} ms";
+            }
+        }
+
+        private IReadOnlyList<string> BuildKnownSerialsForRedaction()
+        {
+            var serials = new List<string>();
+            if (SelectedDevice != null)
+            {
+                if (!string.IsNullOrWhiteSpace(SelectedDevice.Serial)) serials.Add(SelectedDevice.Serial);
+                if (!string.IsNullOrWhiteSpace(SelectedDevice.HardwareSerial)) serials.Add(SelectedDevice.HardwareSerial);
+            }
+            foreach (var d in DeviceList)
+            {
+                if (!string.IsNullOrWhiteSpace(d.Serial)) serials.Add(d.Serial);
+                if (!string.IsNullOrWhiteSpace(d.HardwareSerial)) serials.Add(d.HardwareSerial);
+            }
+            return serials;
         }
 
         [RelayCommand]
@@ -2706,6 +3465,7 @@ namespace ScrcpyDex.App.ViewModels
             _stateMachine.StateChanged -= OnStateMachineStateChanged;
             _executionService.StreamingStarted -= OnExecutionStreamingStarted;
             _executionService.ProcessExited -= OnExecutionProcessExited;
+            _executionService.SessionStopped -= OnExecutionSessionStopped;
             _executionService.ErrorOccurred -= OnExecutionErrorOccurred;
             _executionService.LogReceived -= OnExecutionLogReceived;
             _deviceTracker.DevicesChanged -= OnDeviceTrackerDevicesChanged;
@@ -2713,6 +3473,7 @@ namespace ScrcpyDex.App.ViewModels
 
             _ = _deviceTracker.DisposeAsync();
             _executionService.Dispose();
+            _diagnosticLog.Dispose();
             _sessionLock.Dispose();
         }
 
