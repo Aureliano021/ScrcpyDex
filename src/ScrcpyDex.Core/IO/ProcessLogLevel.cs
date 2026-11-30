@@ -16,22 +16,16 @@ namespace ScrcpyDex.Core.IO
 {
     /// <summary>
     /// Specifies the severity level of a process output or diagnostic log entry.
+    /// Ordered from least severe (Trace) to most severe (Critical).
     /// </summary>
     public enum ProcessLogLevel
     {
-        /// <summary>
-        /// Informational message or standard progress output.
-        /// </summary>
-        Info,
-
-        /// <summary>
-        /// Warning, alert, or non-fatal platform notice (e.g. DRM buffer restrictions).
-        /// </summary>
-        Warning,
-
-        /// <summary>
-        /// Critical failure, error, or unhandled exception.
-        /// </summary>
-        Error
+        Trace = 0,
+        Debug = 1,
+        Info = 2,
+        Success = 3,
+        Warning = 4,
+        Error = 5,
+        Critical = 6
     }
 }
