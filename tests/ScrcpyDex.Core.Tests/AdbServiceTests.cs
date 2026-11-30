@@ -73,6 +73,76 @@ namespace ScrcpyDex.Core.Tests
             Assert.Null(displayId);
         }
 
+        [Fact]
+        public void ParseDeXDisplayId_OneUi7WithDormantDesktopAndScrcpyDeX_SelectsScrcpyDeXDisplayId()
+        {
+            const string oneUiDumpsys = @"
+  DisplayDeviceInfo{""Desktop"": uniqueId=""virtual:android,1000,Desktop,25"", displayId 2, state OFF}
+  DisplayDeviceInfo{""ScrcpyDeX"": uniqueId=""wifi:00:11:22:33:44:55"", displayId 49, state ON}
+";
+
+            int? displayId = AdbService.ParseDeXDisplayId(oneUiDumpsys);
+
+            Assert.Equal(49, displayId);
+        }
+
+        [Fact]
+        public void ParseDeXDisplayId_DormantDesktopOnlyWithoutScrcpyDeX_ReturnsNull()
+        {
+            const string dormantOnlyDumpsys = @"
+  DisplayDeviceInfo{""Built-in Screen"": displayId 0}
+  DisplayDeviceInfo{""Desktop"": uniqueId=""virtual:android,1000,Desktop,25"", displayId 2, state OFF}
+";
+
+            int? displayId = AdbService.ParseDeXDisplayId(dormantOnlyDumpsys);
+
+            Assert.Null(displayId);
+        }
+
+        [Fact]
+        public void ParseActiveSplitDesktopDisplayId_OneUi7ActiveDesktopAndScrcpyDeX_SelectsDesktopDisplayId()
+        {
+            const string activeSplitDumpsys = @"
+  Display 2:
+    mDisplayId=2
+    mLayerStack=2
+    mHasContent=true
+    mPrimaryDisplayDevice=Desktop
+    mBaseDisplayInfo=DisplayInfo{""Desktop"", displayId 2, state ON, type VIRTUAL}
+  Display 79:
+    mDisplayId=79
+    mLayerStack=79
+    mHasContent=false
+    mPrimaryDisplayDevice=ScrcpyDeX
+    mBaseDisplayInfo=DisplayInfo{""ScrcpyDeX"", displayId 79, state ON, type WIFI}
+";
+
+            int? splitId = AdbService.ParseActiveSplitDesktopDisplayId(activeSplitDumpsys);
+
+            Assert.Equal(2, splitId);
+        }
+
+        [Fact]
+        public void ParseActiveSplitDesktopDisplayId_DormantDesktopStateOff_ReturnsNull()
+        {
+            const string dormantSplitDumpsys = @"
+  Display 2:
+    mDisplayId=2
+    mHasContent=false
+    mPrimaryDisplayDevice=Desktop
+    mBaseDisplayInfo=DisplayInfo{""Desktop"", displayId 2, state OFF, type VIRTUAL}
+  Display 79:
+    mDisplayId=79
+    mHasContent=false
+    mPrimaryDisplayDevice=ScrcpyDeX
+    mBaseDisplayInfo=DisplayInfo{""ScrcpyDeX"", displayId 79, state ON, type WIFI}
+";
+
+            int? splitId = AdbService.ParseActiveSplitDesktopDisplayId(dormantSplitDumpsys);
+
+            Assert.Null(splitId);
+        }
+
         [Theory]
         [InlineData("", 2, 160)]
         [InlineData("   ", 2, 160)]

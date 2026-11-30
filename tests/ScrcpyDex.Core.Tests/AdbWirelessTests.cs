@@ -229,6 +229,96 @@ namespace ScrcpyDex.Core.Tests
             Assert.Contains(WirelessPairingState.Paired, observedStates);
         }
 
+        [Fact]
+        public void SelectBestTlsConnectEndpoint_IgnoresPairingServiceAndMatchesHardwareAndIp()
+        {
+            var endpoints = new[]
+            {
+                new MdnsAdbServiceEndpoint("adb-R5CW123456-pair", "_adb-tls-pairing._tcp", "192.0.2.76", 44444),
+                new MdnsAdbServiceEndpoint("adb-OTHER-xyz", "_adb-tls-connect._tcp", "192.0.2.99", 35555),
+                new MdnsAdbServiceEndpoint("adb-R5CW123456-BHIcNX", "_adb-tls-connect._tcp", "192.0.2.76", 40639)
+            };
+
+            var selected = AdbService.SelectBestTlsConnectEndpoint(endpoints, "R5CW123456", "192.0.2.76");
+
+            Assert.NotNull(selected);
+            Assert.Equal("_adb-tls-connect._tcp", selected!.ServiceType);
+            Assert.Equal(40639, selected.Port);
+            Assert.Equal("192.0.2.76", selected.IpAddress);
+        }
+
+        [Fact]
+        public void SelectBestTlsConnectEndpoint_WhenOnlyPairingPresent_ReturnsNull()
+        {
+            var endpoints = new[]
+            {
+                new MdnsAdbServiceEndpoint("adb-R5CW123456-pair", "_adb-tls-pairing._tcp", "192.0.2.76", 44444)
+            };
+
+            var selected = AdbService.SelectBestTlsConnectEndpoint(endpoints, "R5CW123456", "192.0.2.76");
+
+            Assert.Null(selected);
+        }
+
+        [Theory]
+        [InlineData("cannot connect to 192.0.2.76:40639: An attempt was made to access a socket in a way forbidden by its access permissions. (10013)", true)]
+        [InlineData("cannot connect to 192.0.2.76:5555: WSAEACCES", true)]
+        [InlineData("cannot connect to 192.0.2.76:5555: Connection refused (10061)", false)]
+        public void IsSocketPermissionError10013_DetectsAccessPermissionFailures(string output, bool expected)
+        {
+            Assert.Equal(expected, AdbService.IsSocketPermissionError10013(output));
+        }
+
+        [Fact]
+        public void FormatWirelessConnectionError_PreservesError10013AndAddsActionableDiagnosis()
+        {
+            const string raw = "cannot connect to 192.0.2.76:40639: An attempt was made to access a socket in a way forbidden by its access permissions. (10013)";
+            string formatted = AdbService.FormatWirelessConnectionError("192.0.2.76:40639", raw, isTlsAttempt: true);
+
+            Assert.Contains("10013", formatted);
+            Assert.Contains("192.0.2.76:40639", formatted);
+            Assert.Contains("Windows Firewall", formatted);
+            Assert.Contains("USB ADB remains active", formatted);
+        }
+
+        [Fact]
+        public void ParseTlsPortFromDumpsysAdb_ExtractsAlternateFieldFormat()
+        {
+            const string dumpsys = "ADB MANAGER STATE:\n  mTlsPort=40639\n";
+            Assert.Equal(40639, AdbService.ParseTlsPortFromDumpsysAdb(dumpsys));
+        }
+
+        [Fact]
+        public void ParseWildcardAdbdTlsPortFromProcNetTcp_ExtractsTlsPortAndIgnoresLoopbackAnd5555AndPairing()
+        {
+            const string procNet =
+                "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+                "   0: 00000000000000000000000001000000:84CB 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1001\n" +
+                "   1: 00000000000000000000000000000000:15B3 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1002\n" +
+                "   2: 00000000000000000000000000000000:829F 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1003\n" +
+                "   3: 00000000000000000000000000000000:987B 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1004\n";
+
+            var pairingPorts = new System.Collections.Generic.HashSet<int> { 33439 }; // 0x829F = 33439
+            int? port = AdbService.ParseWildcardAdbdTlsPortFromProcNetTcp(procNet, pairingPorts);
+
+            Assert.Equal(39035, port); // 0x987B = 39035
+        }
+
+        [Fact]
+        public void ParseTlsConnectPortFromServiceDiscovery_ExtractsActiveConnectPortOnly()
+        {
+            const string nsd =
+                "  2026-11-30T01:17:29.027 - [MdnsAdvertiser] Adding service name: adb-R5CW123456-BHIcNX, type: _adb-tls-pairing._tcp, subtypes: , hostAddresses: , hostname: null, port: 33439, network: null with ID 421\n" +
+                "  2026-11-30T01:18:00.000 - [MdnsAdvertiser] Adding service name: adb-R5CW123456-BHIcNX, type: _adb-tls-connect._tcp, subtypes: , hostAddresses: , hostname: null, port: 40639, network: null with ID 425\n";
+
+            int? connectPort = AdbService.ParseTlsConnectPortFromServiceDiscovery(nsd);
+            var pairingPorts = AdbService.ParsePairingPortsFromServiceDiscovery(nsd);
+
+            Assert.Equal(40639, connectPort);
+            Assert.Contains(33439, pairingPorts);
+            Assert.DoesNotContain(40639, pairingPorts);
+        }
+
         private static byte[] BuildSyntheticMdnsResponse(string instanceFullName, string targetHost, ushort port, byte[] ipv4)
         {
             using var ms = new MemoryStream();
