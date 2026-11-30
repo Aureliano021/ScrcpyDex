@@ -314,6 +314,30 @@ namespace ScrcpyDex.Cli.Commands
             {
                 settings.Input.MouseDriver = options.MouseDriver;
             }
+            if (!string.IsNullOrWhiteSpace(options.KeyboardDriver))
+            {
+                settings.Input.KeyboardDriver = options.KeyboardDriver;
+            }
+            if (!string.IsNullOrWhiteSpace(options.ReleaseKey))
+            {
+                settings.Input.ReleaseKey = options.ReleaseKey;
+            }
+            if (options.MouseSensitivity.HasValue)
+            {
+                settings.Input.MouseSensitivity = options.MouseSensitivity.Value;
+            }
+            if (options.ScrollSensitivity.HasValue)
+            {
+                settings.Input.ScrollSensitivity = options.ScrollSensitivity.Value;
+            }
+            if (options.InputEnabled.HasValue)
+            {
+                settings.Input.Enabled = options.InputEnabled.Value;
+            }
+            if (options.ForwardShortcuts.HasValue)
+            {
+                settings.Input.ForwardShortcuts = options.ForwardShortcuts.Value;
+            }
             if (!string.IsNullOrWhiteSpace(options.RenderDriver))
             {
                 settings.Display.RenderDriver = options.RenderDriver;

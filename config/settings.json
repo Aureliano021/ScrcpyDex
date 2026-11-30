@@ -17,9 +17,15 @@
     "bufferMs": 50
   },
   "input": {
-    "mouseDriver": "uhid",
+    "enabled": true,
+    "keyboardDriver": "auto",
+    "mouseDriver": "auto",
     "releaseKey": "LeftAlt",
-    "forwardShortcuts": false
+    "mouseSensitivity": 1.0,
+    "scrollSensitivity": 1.0,
+    "forwardGamepad": false,
+    "forwardShortcuts": true,
+    "restoreInputOnReconnect": true
   },
   "device": {
     "turnScreenOff": false,

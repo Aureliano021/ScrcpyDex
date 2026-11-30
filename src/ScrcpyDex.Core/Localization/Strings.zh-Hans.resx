@@ -1023,4 +1023,19 @@ sudo apt install va-driver-all i965-va-driver intel-media-va-driver vainfo mesa-
   <data name="Status_InvalidAdbExecutable" xml:space="preserve">
     <value>所选的 adb 可执行文件无效。请选择有效的 Android Debug Bridge 二进制文件。</value>
   </data>
+  <data name="Input_Enabled" xml:space="preserve">
+    <value>启用输入转发</value>
+  </data>
+  <data name="Input_KeyboardMode" xml:space="preserve">
+    <value>键盘输入模式</value>
+  </data>
+  <data name="Input_MouseSensitivity" xml:space="preserve">
+    <value>鼠标灵敏度</value>
+  </data>
+  <data name="Input_ScrollSensitivity" xml:space="preserve">
+    <value>滚轮灵敏度</value>
+  </data>
+  <data name="Input_RestoreOnReconnect" xml:space="preserve">
+    <value>重新连接时恢复输入设置</value>
+  </data>
 </root>

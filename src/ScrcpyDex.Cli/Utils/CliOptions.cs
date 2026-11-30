@@ -44,7 +44,13 @@ namespace ScrcpyDex.Cli.Utils
         public bool? StayAwake { get; set; }
         public bool? TurnScreenOff { get; set; }
         public bool? Fullscreen { get; set; }
+        public bool? InputEnabled { get; set; }
+        public string? KeyboardDriver { get; set; }
         public string? MouseDriver { get; set; }
+        public string? ReleaseKey { get; set; }
+        public double? MouseSensitivity { get; set; }
+        public double? ScrollSensitivity { get; set; }
+        public bool? ForwardShortcuts { get; set; }
         public string? RenderDriver { get; set; }
         public bool? AudioEnabled { get; set; }
         public string? CustomConfigPath { get; set; }
@@ -228,6 +234,28 @@ namespace ScrcpyDex.Cli.Utils
                         break;
                     case "--mouse":
                         options.MouseDriver = GetVal();
+                        break;
+                    case "--keyboard":
+                        options.KeyboardDriver = GetVal();
+                        break;
+                    case "--shortcut-mod":
+                    case "--release-key":
+                        options.ReleaseKey = GetVal();
+                        break;
+                    case "--mouse-sensitivity":
+                        if (double.TryParse(GetVal(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double mouseSens))
+                            options.MouseSensitivity = Math.Clamp(mouseSens, 0.25, 3.0);
+                        break;
+                    case "--scroll-sensitivity":
+                        if (double.TryParse(GetVal(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double scrollSens))
+                            options.ScrollSensitivity = Math.Clamp(scrollSens, 0.25, 3.0);
+                        break;
+                    case "--no-control":
+                    case "--disable-input":
+                        options.InputEnabled = false;
+                        break;
+                    case "--forward-shortcuts":
+                        options.ForwardShortcuts = true;
                         break;
                     case "--touch":
                     case "--touchscreen":
