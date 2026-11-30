@@ -337,7 +337,13 @@ scrcpy-dex start
 * `--resolution` / `--max-size <value>`: Display resolution (e.g., `1920x1080`, `native`) or max dimension.
 * `--dpi <dpi>`: Virtual DeX display density in DPI (default: `160`).
 * `--codec <h264|h265|av1>`: Video compression codec (default: `h264`).
-* `--mouse <uhid|sdk|aoa|disabled>`: Mouse input driver (default: `uhid`).
+* `--keyboard <auto|uhid|sdk|aoa|disabled>`: Keyboard input driver (default: `auto`, preferring UHID with automatic SDK fallback).
+* `--mouse <auto|uhid|sdk|aoa|disabled>`: Mouse input driver (default: `auto`, preferring UHID with automatic SDK fallback).
+* `--release-key` / `--shortcut-mod <LeftAlt|RightAlt|RightCtrl|WindowsKey>`: Modifier key for scrcpy shortcuts/capture release.
+* `--mouse-sensitivity <0.25..3.0>`: Mouse pointer speed multiplier (default: `1.0`).
+* `--scroll-sensitivity <0.25..3.0>`: Scroll speed multiplier (default: `1.0`).
+* `--forward-shortcuts`: Forward OS shortcuts to the DeX session.
+* `--no-control` / `--disable-input`: View-only mode with input forwarding disabled.
 * `--render-driver <auto|opengl|software>`: SDL render driver override.
 * `--no-audio`: Disable audio forwarding over ADB.
 * `--fullscreen`: Launch `scrcpy` directly in fullscreen mode.
