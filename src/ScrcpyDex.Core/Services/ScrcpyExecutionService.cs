@@ -14,11 +14,13 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using ScrcpyDex.Core.Configuration;
+using ScrcpyDex.Core.Diagnostics;
 using ScrcpyDex.Core.IO;
 using ScrcpyDex.Core.Lifecycle;
 using ScrcpyDex.Core.Platform;
@@ -32,15 +34,25 @@ namespace ScrcpyDex.Services
         int? CurrentProcessId { get; }
         string? ResolvedScrcpyPath { get; }
         string? ResolvedServerJarPath { get; }
+        string ActiveKeyboardTransport => "unknown";
+        string ActiveMouseTransport => "unknown";
+        string UhidInitializationStatus => "Not Started";
+        bool SdkFallbackActive => false;
+        int? LastExitCode => null;
+        SessionShutdownReason LastShutdownReason => SessionShutdownReason.None;
+        double LastStartupDurationMs => 0;
+        double LastShutdownDurationMs => 0;
 
         event EventHandler? StreamingStarted;
         event EventHandler<int>? ProcessExited;
+        event EventHandler<SessionShutdownReason>? SessionStopped { add { } remove { } }
         event EventHandler<string>? ErrorOccurred;
         event EventHandler<ProcessLogEntry>? LogReceived;
 
         Task<bool> StartAsync(ScrcpyDeXSettings settings, string? serial = null, int? displayId = null, CancellationToken ct = default);
         Task<bool> StartAsync(DisplayConfig config, string? serial = null, int? displayId = null, CancellationToken ct = default);
         Task StopAsync(TimeSpan? timeout = null);
+        Task StopAsync(TimeSpan? timeout, SessionShutdownReason reason) => StopAsync(timeout);
     }
 
     /// <summary>
@@ -61,6 +73,8 @@ namespace ScrcpyDex.Services
         private bool _isDisposed;
         private bool _streamingStartedFired;
         private bool _stopping;
+        private bool _uhidFailureDetected;
+        private bool _suppressStartupFallbackEvents;
 
         public bool IsRunning
         {
@@ -93,9 +107,18 @@ namespace ScrcpyDex.Services
 
         public string? ResolvedScrcpyPath { get; private set; }
         public string? ResolvedServerJarPath { get; private set; }
+        public string ActiveKeyboardTransport { get; private set; } = "unknown";
+        public string ActiveMouseTransport { get; private set; } = "unknown";
+        public string UhidInitializationStatus { get; private set; } = "Not Started";
+        public bool SdkFallbackActive { get; private set; }
+        public int? LastExitCode { get; private set; }
+        public SessionShutdownReason LastShutdownReason { get; private set; } = SessionShutdownReason.None;
+        public double LastStartupDurationMs { get; private set; }
+        public double LastShutdownDurationMs { get; private set; }
 
         public event EventHandler? StreamingStarted;
         public event EventHandler<int>? ProcessExited;
+        public event EventHandler<SessionShutdownReason>? SessionStopped;
         public event EventHandler<string>? ErrorOccurred;
         public event EventHandler<ProcessLogEntry>? LogReceived;
 
@@ -116,6 +139,7 @@ namespace ScrcpyDex.Services
 
         /// <summary>
         /// Starts scrcpy directly with parameters mapped from ScrcpyDeXSettings.
+        /// Supports automatic UHID -> SDK fallback when keyboard or mouse mode is set to 'auto'.
         /// </summary>
         public async Task<bool> StartAsync(
             ScrcpyDeXSettings settings,
@@ -124,17 +148,6 @@ namespace ScrcpyDex.Services
             CancellationToken ct = default)
         {
             if (settings == null) throw new ArgumentNullException(nameof(settings));
-
-            lock (_stateLock)
-            {
-                if (IsRunning)
-                {
-                    throw new InvalidOperationException("A scrcpy session is already running. Call StopAsync() first.");
-                }
-                _stopping = false;
-                _streamingStartedFired = false;
-                _exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            }
 
             // Resolve scrcpy binary
             string scrcpyPath = ScrcpyPathResolver.ResolveScrcpyExecutable(settings.Paths?.ScrcpyPath ?? _customScrcpyPath);
@@ -145,22 +158,108 @@ namespace ScrcpyDex.Services
                 throw new FileNotFoundException($"scrcpy executable not found at '{scrcpyPath}'. Please verify installation.", scrcpyPath);
             }
 
-            // Resolve or query DeX display ID if not provided
+            // Resolve or query DeX display ID and Android SDK level if not provided
             int? effectiveDisplayId = displayId;
-            if (!effectiveDisplayId.HasValue && !string.IsNullOrWhiteSpace(serial) && _adbService != null)
+            int? androidSdkVersion = null;
+            if (!string.IsNullOrWhiteSpace(serial) && _adbService != null)
             {
+                if (!effectiveDisplayId.HasValue)
+                {
+                    try
+                    {
+                        effectiveDisplayId = await _adbService.FindDeXDisplayIdAsync(serial, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Fallback to scrcpy autodetection
+                    }
+                }
+
                 try
                 {
-                    effectiveDisplayId = await _adbService.FindDeXDisplayIdAsync(serial, ct).ConfigureAwait(false);
+                    androidSdkVersion = await _adbService.GetAndroidSdkVersionAsync(serial, ct).ConfigureAwait(false);
                 }
                 catch
                 {
-                    // Fallback to scrcpy autodetection
+                    // Best effort SDK detection
                 }
             }
 
-            // Build argument list
-            var argsList = BuildArgumentsList(settings, serial, effectiveDisplayId);
+            bool isSplitDesktopDisplay = false;
+            if (!string.IsNullOrWhiteSpace(serial) &&
+                _adbService != null &&
+                effectiveDisplayId.HasValue &&
+                effectiveDisplayId.Value > 0 &&
+                settings.Input?.Enabled == true)
+            {
+                try
+                {
+                    isSplitDesktopDisplay = await _adbService.IsSplitDesktopDisplayActiveAsync(
+                        serial, effectiveDisplayId.Value, ct).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            ScrcpyDeXSettings launchSettings = settings;
+            bool allowFallback = true;
+            if (isSplitDesktopDisplay)
+            {
+                launchSettings = CreateSdkTransportSettings(settings);
+                allowFallback = false;
+                LogReceived?.Invoke(this, new ProcessLogEntry(
+                    DateTimeOffset.Now,
+                    $"One UI split Desktop display detected (Display ID: {effectiveDisplayId}). Selecting SDK keyboard & mouse transport for full video and input compatibility.",
+                    ProcessLogLevel.Info,
+                    LogCategory.Diagnostics,
+                    LogClockSource.HostLocal));
+            }
+
+            return await StartCoreAsync(
+                scrcpyPath,
+                launchSettings,
+                serial,
+                effectiveDisplayId,
+                androidSdkVersion,
+                allowUhidFallback: allowFallback,
+                ct).ConfigureAwait(false);
+        }
+
+        private async Task<bool> StartCoreAsync(
+            string scrcpyPath,
+            ScrcpyDeXSettings settings,
+            string? serial,
+            int? effectiveDisplayId,
+            int? androidSdkVersion,
+            bool allowUhidFallback,
+            CancellationToken ct)
+        {
+            var startupSw = Stopwatch.StartNew();
+            TaskCompletionSource<int> exitTcs;
+            lock (_stateLock)
+            {
+                if (IsRunning)
+                {
+                    throw new InvalidOperationException("A scrcpy session is already running. Call StopAsync() first.");
+                }
+                _stopping = false;
+                _streamingStartedFired = false;
+                _uhidFailureDetected = false;
+                _suppressStartupFallbackEvents = allowUhidFallback && CanAttemptUhidFallback(settings);
+                exitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _exitTcs = exitTcs;
+            }
+
+            bool inputEnabled = settings.Input?.Enabled ?? true;
+            ActiveKeyboardTransport = inputEnabled ? ResolveEffectiveKeyboardDriver(settings.Input, androidSdkVersion) : "disabled";
+            ActiveMouseTransport = inputEnabled ? ResolveEffectiveMouseDriver(settings.Input, androidSdkVersion) : "disabled";
+            SdkFallbackActive = !allowUhidFallback;
+            UhidInitializationStatus = (ActiveKeyboardTransport == "uhid" || ActiveMouseTransport == "uhid")
+                ? "Initializing..."
+                : (SdkFallbackActive ? "Fallback to SDK" : "Not Used (SDK/Disabled)");
+
+            // Build argument list and SDL3 input environment variables
+            var argsList = BuildArgumentsList(settings, serial, effectiveDisplayId, androidSdkVersion);
+            var envVars = BuildEnvironmentVariables(settings);
 
             var psi = new ProcessStartInfo
             {
@@ -173,10 +272,14 @@ namespace ScrcpyDex.Services
                 StandardErrorEncoding = Encoding.UTF8
             };
 
-            // Set working directory if scrcpy executable path is known
             if (File.Exists(scrcpyPath))
             {
                 psi.WorkingDirectory = Path.GetDirectoryName(scrcpyPath) ?? AppContext.BaseDirectory;
+            }
+
+            foreach (var kvp in envVars)
+            {
+                psi.EnvironmentVariables[kvp.Key] = kvp.Value;
             }
 
             foreach (string arg in argsList)
@@ -203,7 +306,7 @@ namespace ScrcpyDex.Services
                 _lifetimeManager.AssignProcess(process);
 
                 // Initialize non-blocking asynchronous stream pumping
-                var processStream = new NonBlockingProcessStream(4096);
+                var processStream = new NonBlockingProcessStream(4096, LogCategory.Scrcpy);
                 processStream.EntryReceived += OnProcessLogEntryReceived;
                 processStream.Bind(process);
 
@@ -213,24 +316,123 @@ namespace ScrcpyDex.Services
                     _processStream = processStream;
                 }
 
-                // Monitor startup: if the process exits within 500ms, it failed to start
-                _ = Task.Run(async () =>
+                // Monitor early startup for UHID initialization failure; if in 'auto' mode, retry with SDK fallback
+                var startupDelayTask = Task.Delay(750, ct);
+                var completedTask = await Task.WhenAny(exitTcs.Task, startupDelayTask).ConfigureAwait(false);
+
+                if (completedTask == exitTcs.Task)
                 {
-                    try
+                    int earlyExitCode = await exitTcs.Task.ConfigureAwait(false);
+                    bool shouldFallback = allowUhidFallback &&
+                                          earlyExitCode != 0 &&
+                                          _uhidFailureDetected &&
+                                          CanAttemptUhidFallback(settings);
+
+                    if (shouldFallback)
                     {
-                        await Task.Delay(600, ct).ConfigureAwait(false);
+                        await StopAsync(TimeSpan.FromMilliseconds(250), SessionShutdownReason.None).ConfigureAwait(false);
                         lock (_stateLock)
                         {
-                            if (!_streamingStartedFired && _currentProcess != null && !_currentProcess.HasExited)
+                            _suppressStartupFallbackEvents = false;
+                        }
+
+                        UhidInitializationStatus = "UHID startup failed -> SDK fallback";
+                        LogReceived?.Invoke(this, new ProcessLogEntry(
+                            DateTimeOffset.Now,
+                            "UHID input initialization failed on device; automatically falling back to SDK input mode.",
+                            ProcessLogLevel.Warning,
+                            LogCategory.InputKeyboard,
+                            LogClockSource.HostLocal));
+
+                        var fallbackSettings = CreateSdkFallbackSettings(settings);
+                        return await StartCoreAsync(
+                            scrcpyPath,
+                            fallbackSettings,
+                            serial,
+                            effectiveDisplayId,
+                            androidSdkVersion,
+                            allowUhidFallback: false,
+                            ct).ConfigureAwait(false);
+                    }
+
+                    bool suppressed;
+                    lock (_stateLock)
+                    {
+                        suppressed = _suppressStartupFallbackEvents;
+                        _suppressStartupFallbackEvents = false;
+                    }
+                    if (suppressed)
+                    {
+                        ProcessExited?.Invoke(this, earlyExitCode);
+                    }
+
+                    return earlyExitCode == 0;
+                }
+
+                // Verify live UHID device registration in Android InputReader (catches silent Enabled=false on One UI)
+                if ((ActiveKeyboardTransport == "uhid" || ActiveMouseTransport == "uhid") &&
+                    _adbService != null &&
+                    !string.IsNullOrWhiteSpace(serial))
+                {
+                    await Task.Delay(450, ct).ConfigureAwait(false);
+                    if (IsRunning)
+                    {
+                        var verification = await _adbService.VerifyUhidInputDevicesAsync(serial, ct).ConfigureAwait(false);
+                        bool kbdOk = ActiveKeyboardTransport != "uhid" || (verification.KeyboardDetected && verification.KeyboardEnabled);
+                        bool mouseOk = ActiveMouseTransport != "uhid" || (verification.MouseDetected && verification.MouseEnabled);
+
+                        if (!kbdOk || !mouseOk)
+                        {
+                            string reason = $"UHID verification failed ({verification.Summary})";
+                            UhidInitializationStatus = reason;
+
+                            if (allowUhidFallback && CanAttemptUhidFallback(settings))
                             {
-                                _streamingStartedFired = true;
-                                StreamingStarted?.Invoke(this, EventArgs.Empty);
+                                LogReceived?.Invoke(this, new ProcessLogEntry(
+                                    DateTimeOffset.Now,
+                                    $"{reason}; falling back to SDK input mode.",
+                                    ProcessLogLevel.Warning,
+                                    LogCategory.Diagnostics,
+                                    LogClockSource.HostLocal));
+
+                                await StopAsync(TimeSpan.FromMilliseconds(400), SessionShutdownReason.None).ConfigureAwait(false);
+                                var fallbackSettings = CreateSdkFallbackSettings(settings);
+                                return await StartCoreAsync(
+                                    scrcpyPath,
+                                    fallbackSettings,
+                                    serial,
+                                    effectiveDisplayId,
+                                    androidSdkVersion,
+                                    allowUhidFallback: false,
+                                    ct).ConfigureAwait(false);
                             }
+
+                            LogReceived?.Invoke(this, new ProcessLogEntry(
+                                DateTimeOffset.Now,
+                                $"Warning: {reason}. Manual SDK mode recommended in Settings.",
+                                ProcessLogLevel.Warning,
+                                LogCategory.Diagnostics,
+                                LogClockSource.HostLocal));
+                        }
+                        else
+                        {
+                            UhidInitializationStatus = $"Verified Enabled ({verification.Summary})";
                         }
                     }
-                    catch (OperationCanceledException) { }
-                    catch { }
-                }, ct);
+                }
+
+                startupSw.Stop();
+                LastStartupDurationMs = startupSw.Elapsed.TotalMilliseconds;
+
+                lock (_stateLock)
+                {
+                    _suppressStartupFallbackEvents = false;
+                    if (!_streamingStartedFired && _currentProcess != null && !_currentProcess.HasExited)
+                    {
+                        _streamingStartedFired = true;
+                        StreamingStarted?.Invoke(this, EventArgs.Empty);
+                    }
+                }
 
                 return true;
             }
@@ -264,32 +466,49 @@ namespace ScrcpyDex.Services
 
         /// <summary>
         /// Stops the running scrcpy session gracefully, then forces termination if unresponsive.
+        /// Detaches process exit handlers so explicit session teardown never triggers duplicate exit events or closes the host app.
         /// </summary>
-        public async Task StopAsync(TimeSpan? timeout = null)
+        public Task StopAsync(TimeSpan? timeout = null) =>
+            StopAsync(timeout, SessionShutdownReason.UserStop);
+
+        public async Task StopAsync(TimeSpan? timeout, SessionShutdownReason reason)
         {
+            var stopSw = Stopwatch.StartNew();
             Process? proc;
             NonBlockingProcessStream? stream;
 
             lock (_stateLock)
             {
-                if (_stopping || _currentProcess == null) return;
+                if (_stopping) return;
+                if (_currentProcess == null)
+                {
+                    if (reason != SessionShutdownReason.None)
+                    {
+                        LastShutdownReason = reason;
+                        SessionStopped?.Invoke(this, reason);
+                    }
+                    return;
+                }
                 _stopping = true;
                 proc = _currentProcess;
                 stream = _processStream;
             }
 
-            TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromMilliseconds(350);
+            // Detach Exited handler before intentional stop so TerminateProcess exit code -1
+            // does not emit a false crash or trigger duplicate teardown.
+            proc.Exited -= OnProcessExitedInternal;
 
-            if (proc != null && !proc.HasExited)
+            TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromMilliseconds(800);
+            int? exitCode = null;
+
+            if (!proc.HasExited)
             {
                 try
                 {
-                    // 1. Attempt clean UI window close
                     proc.CloseMainWindow();
                 }
                 catch { }
 
-                // 2. Wait up to 150ms for process to exit cleanly
                 using var timeoutCts = new CancellationTokenSource(effectiveTimeout);
                 try
                 {
@@ -297,16 +516,22 @@ namespace ScrcpyDex.Services
                 }
                 catch { }
 
-                // 3. Immediately terminate process tree if not exited
                 try
                 {
                     if (!proc.HasExited)
                     {
                         proc.Kill(entireProcessTree: true);
+                        await proc.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
                     }
                 }
                 catch { }
             }
+
+            try
+            {
+                if (proc.HasExited) exitCode = proc.ExitCode;
+            }
+            catch { }
 
             if (stream != null)
             {
@@ -317,12 +542,28 @@ namespace ScrcpyDex.Services
                 catch { }
             }
 
+            try { proc.Dispose(); } catch { }
+
+            stopSw.Stop();
+            LastShutdownDurationMs = stopSw.Elapsed.TotalMilliseconds;
+            LastExitCode = exitCode;
+            if (reason != SessionShutdownReason.None)
+            {
+                LastShutdownReason = reason;
+            }
+
             lock (_stateLock)
             {
                 _currentProcess = null;
                 _processStream = null;
                 _stopping = false;
                 _streamingStartedFired = false;
+                _suppressStartupFallbackEvents = false;
+            }
+
+            if (reason != SessionShutdownReason.None)
+            {
+                SessionStopped?.Invoke(this, reason);
             }
         }
 
@@ -330,7 +571,20 @@ namespace ScrcpyDex.Services
         /// <summary>
         /// Builds the list of scrcpy command line arguments based on ScrcpyDeXSettings.
         /// </summary>
-        public static List<string> BuildArgumentsList(ScrcpyDeXSettings settings, string? serial = null, int? displayId = null)
+        public static List<string> BuildArgumentsList(
+            ScrcpyDeXSettings settings,
+            string? serial = null,
+            int? displayId = null) =>
+            BuildArgumentsList(settings, serial, displayId, androidSdkVersion: null);
+
+        /// <summary>
+        /// Builds the list of scrcpy command line arguments based on ScrcpyDeXSettings and target Android SDK level.
+        /// </summary>
+        public static List<string> BuildArgumentsList(
+            ScrcpyDeXSettings settings,
+            string? serial,
+            int? displayId,
+            int? androidSdkVersion)
         {
             if (settings == null) throw new ArgumentNullException(nameof(settings));
 
@@ -349,7 +603,7 @@ namespace ScrcpyDex.Services
                 string.Equals(renderDriver, "auto", StringComparison.OrdinalIgnoreCase))
             {
                 // When "auto" or unset:
-                // On Windows: omit --render-driver entirely so SDL2 chooses the best driver and automatically falls back if D3D11 is unsupported
+                // On Windows: omit --render-driver entirely so SDL chooses the best driver and automatically falls back if D3D11 is unsupported
                 // On Linux/POSIX: enforce opengl to prevent invalid driver selections
                 if (!OperatingSystem.IsWindows())
                 {
@@ -367,15 +621,43 @@ namespace ScrcpyDex.Services
                 args.Add($"--render-driver={renderDriver}");
             }
 
-            // Hardware UHID / SDK touchscreen / AOA mouse injection
-            string mouseDriver = NormalizeMouseDriver(settings.Input?.MouseDriver);
-            if (mouseDriver == "disabled")
+            // Input forwarding configuration (Keyboard, Mouse/Touchpad, Shortcut Modifier, Gamepad)
+            bool inputEnabled = settings.Input?.Enabled ?? true;
+            if (!inputEnabled)
             {
-                args.Add("--no-mouse");
+                args.Add("--no-control");
             }
             else
             {
-                args.Add($"--mouse={mouseDriver}");
+                string mouseDriver = ResolveEffectiveMouseDriver(settings.Input, androidSdkVersion);
+                if (mouseDriver == "disabled")
+                {
+                    args.Add("--no-mouse");
+                }
+                else
+                {
+                    args.Add($"--mouse={mouseDriver}");
+                    // Ensure right-click, middle-click, and extra mouse buttons forward directly to DeX
+                    // in both UHID and SDK modes (Shift+Right-Click triggers Android Back).
+                    args.Add("--mouse-bind=++++:bhsn");
+                }
+
+                string keyboardDriver = ResolveEffectiveKeyboardDriver(settings.Input, androidSdkVersion);
+                args.Add($"--keyboard={keyboardDriver}");
+
+                string shortcutMod = NormalizeShortcutMod(
+                    settings.Input?.ReleaseKey,
+                    settings.Input?.ForwardShortcuts ?? true);
+                if (!string.IsNullOrWhiteSpace(shortcutMod))
+                {
+                    args.Add($"--shortcut-mod={shortcutMod}");
+                }
+
+                if (settings.Input?.ForwardGamepad == true)
+                {
+                    string gamepadDriver = (mouseDriver == "aoa" || keyboardDriver == "aoa") ? "aoa" : "uhid";
+                    args.Add($"--gamepad={gamepadDriver}");
+                }
             }
 
             // Video Bitrate
@@ -438,12 +720,6 @@ namespace ScrcpyDex.Services
                 args.Add($"--record={settings.Display.RecordFile}");
             }
 
-            // Keyboard shortcut forwarding (UHID)
-            if (settings.Input?.ForwardShortcuts == true)
-            {
-                args.Add("--keyboard=uhid");
-            }
-
             // Window mode
             string windowMode = settings.Display?.WindowMode?.ToLowerInvariant() ?? "normal";
             if (windowMode == "fullscreen")
@@ -459,6 +735,31 @@ namespace ScrcpyDex.Services
             args.Add("--window-title=ScrcpyDeX - Samsung DeX Compatible Client");
 
             return args;
+        }
+
+        /// <summary>
+        /// Builds verified SDL3 environment variables for mouse/touchpad sensitivity scaling.
+        /// Note: SDL_MOUSE_FOCUS_CLICKTHROUGH is intentionally omitted because scrcpy 5.0.1 sets
+        /// SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH internally; overriding via env causes a benign SDL3 warning.
+        /// </summary>
+        public static Dictionary<string, string> BuildEnvironmentVariables(ScrcpyDeXSettings settings)
+        {
+            if (settings == null) throw new ArgumentNullException(nameof(settings));
+
+            var env = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["SDL_MOUSE_RELATIVE_SYSTEM_SCALE"] = "1"
+            };
+
+            if (settings.Input?.Enabled != false)
+            {
+                double sensitivity = Math.Clamp(settings.Input?.MouseSensitivity ?? 1.0, 0.25, 3.0);
+                string formatted = sensitivity.ToString("0.##", CultureInfo.InvariantCulture);
+                env["SDL_MOUSE_RELATIVE_SPEED_SCALE"] = formatted;
+                env["SDL_MOUSE_NORMAL_SPEED_SCALE"] = formatted;
+            }
+
+            return env;
         }
 
         public static string? NormalizeRenderDriver(string? renderDriver)
@@ -506,10 +807,16 @@ namespace ScrcpyDex.Services
         {
             if (string.IsNullOrWhiteSpace(mouseDriver))
             {
-                return "uhid";
+                return "auto";
             }
 
             string trimmed = mouseDriver.Trim();
+            if (trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Automatic", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                return "auto";
+            }
             if (trimmed.Equals("uhid", StringComparison.OrdinalIgnoreCase) ||
                 trimmed.StartsWith("UHID", StringComparison.OrdinalIgnoreCase))
             {
@@ -536,6 +843,212 @@ namespace ScrcpyDex.Services
             }
 
             return trimmed.ToLowerInvariant();
+        }
+
+        public static string NormalizeKeyboardDriver(string? keyboardDriver)
+        {
+            if (string.IsNullOrWhiteSpace(keyboardDriver))
+            {
+                return "auto";
+            }
+
+            string trimmed = keyboardDriver.Trim();
+            if (trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Automatic", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                return "auto";
+            }
+            if (trimmed.Equals("uhid", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("UHID", StringComparison.OrdinalIgnoreCase))
+            {
+                return "uhid";
+            }
+            if (trimmed.Equals("sdk", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("SDK", StringComparison.OrdinalIgnoreCase))
+            {
+                return "sdk";
+            }
+            if (trimmed.Equals("aoa", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("AOA", StringComparison.OrdinalIgnoreCase))
+            {
+                return "aoa";
+            }
+            if (trimmed.Equals("disabled", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("off", StringComparison.OrdinalIgnoreCase))
+            {
+                return "disabled";
+            }
+
+            return trimmed.ToLowerInvariant();
+        }
+
+        public static string ResolveEffectiveMouseDriver(InputSection? input, int? androidSdkVersion = null)
+        {
+            if (input?.Enabled == false)
+            {
+                return "disabled";
+            }
+
+            string normalized = NormalizeMouseDriver(input?.MouseDriver);
+            if (normalized == "auto")
+            {
+                // UHID requires Android 9 (API 28) or newer; fall back to SDK on older devices
+                return (androidSdkVersion.HasValue && androidSdkVersion.Value < 28) ? "sdk" : "uhid";
+            }
+
+            return normalized;
+        }
+
+        public static string ResolveEffectiveKeyboardDriver(InputSection? input, int? androidSdkVersion = null)
+        {
+            if (input?.Enabled == false)
+            {
+                return "disabled";
+            }
+
+            string normalized = NormalizeKeyboardDriver(input?.KeyboardDriver);
+            if (normalized == "auto")
+            {
+                // UHID requires Android 9 (API 28) or newer; fall back to SDK on older devices
+                return (androidSdkVersion.HasValue && androidSdkVersion.Value < 28) ? "sdk" : "uhid";
+            }
+
+            return normalized;
+        }
+
+        public static string NormalizeShortcutMod(string? releaseKey, bool forwardShortcuts)
+        {
+            string trimmed = releaseKey?.Trim() ?? string.Empty;
+
+            if (trimmed.Equals("RightCtrl", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("RightControl", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("rctrl", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Right Ctrl", StringComparison.OrdinalIgnoreCase))
+            {
+                return "rctrl";
+            }
+
+            if (trimmed.Equals("RightAlt", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("ralt", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Right Alt", StringComparison.OrdinalIgnoreCase))
+            {
+                return "ralt";
+            }
+
+            if (trimmed.Equals("WindowsKey", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("LeftSuper", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("lsuper", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Windows", StringComparison.OrdinalIgnoreCase))
+            {
+                return "lsuper";
+            }
+
+            if (trimmed.Equals("LeftAlt", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("lalt", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Left Alt", StringComparison.OrdinalIgnoreCase))
+            {
+                // When forwarding OS shortcuts, map to lalt so Win/Super remains free for DeX;
+                // otherwise use scrcpy's default lalt,lsuper pair.
+                return forwardShortcuts ? "lalt" : "lalt,lsuper";
+            }
+
+            return forwardShortcuts ? "lalt" : "lalt,lsuper";
+        }
+
+        public static bool CanAttemptUhidFallback(ScrcpyDeXSettings? settings)
+        {
+            if (settings?.Input == null || !settings.Input.Enabled)
+            {
+                return false;
+            }
+
+            return NormalizeKeyboardDriver(settings.Input.KeyboardDriver) == "auto" ||
+                   NormalizeMouseDriver(settings.Input.MouseDriver) == "auto";
+        }
+
+        public static bool IsUhidInitializationFailure(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            if (text.Contains("Could not push UHID_INPUT message", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return text.Contains("UHID_CREATE", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("sc_mouse_uhid_init", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("sc_keyboard_uhid_init", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("/dev/uhid", StringComparison.OrdinalIgnoreCase) ||
+                   (text.Contains("uhid", StringComparison.OrdinalIgnoreCase) &&
+                    (text.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("error", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("cannot", StringComparison.OrdinalIgnoreCase) ||
+                     text.Contains("permission", StringComparison.OrdinalIgnoreCase)));
+        }
+
+        public static ScrcpyDeXSettings CreateSdkTransportSettings(ScrcpyDeXSettings source)
+        {
+            if (source == null) throw new ArgumentNullException(nameof(source));
+
+            return new ScrcpyDeXSettings
+            {
+                Version = source.Version,
+                Language = source.Language,
+                Display = source.Display,
+                Audio = source.Audio,
+                Device = source.Device,
+                Paths = source.Paths,
+                Ui = source.Ui,
+                Input = new InputSection
+                {
+                    Enabled = source.Input?.Enabled ?? true,
+                    KeyboardDriver = (source.Input?.Enabled ?? true) ? "sdk" : "disabled",
+                    MouseDriver = (source.Input?.Enabled ?? true) ? "sdk" : "disabled",
+                    ReleaseKey = source.Input?.ReleaseKey ?? "LeftAlt",
+                    MouseSensitivity = source.Input?.MouseSensitivity ?? 1.0,
+                    ScrollSensitivity = source.Input?.ScrollSensitivity ?? 1.0,
+                    ForwardGamepad = source.Input?.ForwardGamepad ?? false,
+                    ForwardShortcuts = source.Input?.ForwardShortcuts ?? true,
+                    RestoreInputOnReconnect = source.Input?.RestoreInputOnReconnect ?? true
+                }
+            };
+        }
+
+        public static ScrcpyDeXSettings CreateSdkFallbackSettings(ScrcpyDeXSettings source)
+        {
+            if (source == null) throw new ArgumentNullException(nameof(source));
+
+            return new ScrcpyDeXSettings
+            {
+                Version = source.Version,
+                Language = source.Language,
+                Display = source.Display,
+                Audio = source.Audio,
+                Device = source.Device,
+                Paths = source.Paths,
+                Ui = source.Ui,
+                Input = new InputSection
+                {
+                    Enabled = source.Input?.Enabled ?? true,
+                    KeyboardDriver = NormalizeKeyboardDriver(source.Input?.KeyboardDriver) == "auto"
+                        ? "sdk"
+                        : source.Input?.KeyboardDriver ?? "sdk",
+                    MouseDriver = NormalizeMouseDriver(source.Input?.MouseDriver) == "auto"
+                        ? "sdk"
+                        : source.Input?.MouseDriver ?? "sdk",
+                    ReleaseKey = source.Input?.ReleaseKey ?? "LeftAlt",
+                    MouseSensitivity = source.Input?.MouseSensitivity ?? 1.0,
+                    ScrollSensitivity = source.Input?.ScrollSensitivity ?? 1.0,
+                    ForwardGamepad = source.Input?.ForwardGamepad ?? false,
+                    ForwardShortcuts = source.Input?.ForwardShortcuts ?? true,
+                    RestoreInputOnReconnect = source.Input?.RestoreInputOnReconnect ?? true
+                }
+            };
         }
 
         public static bool TryResolveDisplayDimensions(DisplaySection? display, out int width, out int height)
@@ -649,9 +1162,15 @@ namespace ScrcpyDex.Services
                 },
                 Input = new InputSection
                 {
+                    Enabled = config.InputEnabled,
+                    KeyboardDriver = config.KeyboardDriver,
                     MouseDriver = config.MouseDriver,
                     ReleaseKey = config.ReleaseKey,
-                    ForwardShortcuts = config.ForwardShortcuts
+                    MouseSensitivity = config.MouseSensitivity,
+                    ScrollSensitivity = config.ScrollSensitivity,
+                    ForwardGamepad = config.ForwardGamepad,
+                    ForwardShortcuts = config.ForwardShortcuts,
+                    RestoreInputOnReconnect = config.RestoreInputOnReconnect
                 },
                 Device = new DeviceSection
                 {
@@ -673,7 +1192,14 @@ namespace ScrcpyDex.Services
             }
 
             // Detect true fatal errors in process log stream (do not trigger on benign stderr logs or warnings)
-            if (IsFatalErrorIndicator(entry.Text))
+            bool isUhidFail = IsUhidInitializationFailure(entry.Text);
+            if (isUhidFail)
+            {
+                _uhidFailureDetected = true;
+            }
+
+            bool suppressFallbackError = isUhidFail && _suppressStartupFallbackEvents;
+            if (!suppressFallbackError && IsFatalErrorIndicator(entry.Text))
             {
                 if (entry.Text.Contains("D3D11CreateDevice", StringComparison.OrdinalIgnoreCase) ||
                     entry.Text.Contains("glBlendFuncSeparate", StringComparison.OrdinalIgnoreCase) ||
@@ -732,16 +1258,35 @@ namespace ScrcpyDex.Services
             }
             catch { }
 
+            bool suppressExit;
             lock (_stateLock)
             {
+                suppressExit = _suppressStartupFallbackEvents || _stopping;
                 _currentProcess = null;
                 _processStream = null;
                 _stopping = false;
                 _streamingStartedFired = false;
             }
 
+            LastExitCode = exitCode;
+            if (!suppressExit)
+            {
+                LastShutdownReason = exitCode == 0
+                    ? SessionShutdownReason.UserStop
+                    : SessionShutdownReason.UnexpectedProcessTermination;
+            }
+
             _exitTcs?.TrySetResult(exitCode);
-            ProcessExited?.Invoke(this, exitCode);
+            if (!suppressExit)
+            {
+                ProcessExited?.Invoke(this, exitCode);
+            }
+
+            try
+            {
+                if (sender is Process proc) proc.Dispose();
+            }
+            catch { }
         }
 
         public async ValueTask DisposeAsync()
