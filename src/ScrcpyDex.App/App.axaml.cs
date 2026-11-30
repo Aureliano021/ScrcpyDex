@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 using ScrcpyDex.App.ViewModels;
 using ScrcpyDex.App.Views;
 
@@ -30,6 +32,10 @@ namespace ScrcpyDex.App
         {
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
+                // Explicitly tie desktop application lifetime ONLY to main window closure,
+                // never to child scrcpy session termination.
+                desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
+
                 var viewModel = new MainWindowViewModel();
                 var window = new MainWindow
                 {
@@ -38,7 +44,23 @@ namespace ScrcpyDex.App
                 viewModel.SetStorageProvider(window.StorageProvider);
                 viewModel.OpenConsoleWindowRequested = window.OpenOrActivateConsoleWindow;
                 desktop.MainWindow = window;
-                desktop.Exit += (_, _) => viewModel.Dispose();
+
+                Dispatcher.UIThread.UnhandledException += (_, e) =>
+                {
+                    viewModel.ReportUnexpectedException(e.Exception, "UIThread");
+                    e.Handled = true;
+                };
+
+                Program.GlobalExceptionCaptured += (ex, source) =>
+                {
+                    viewModel.ReportUnexpectedException(ex, source);
+                };
+
+                desktop.Exit += (_, _) =>
+                {
+                    viewModel.RecordApplicationExit();
+                    viewModel.Dispose();
+                };
             }
 
             base.OnFrameworkInitializationCompleted();

@@ -48,10 +48,13 @@ namespace ScrcpyDex.Core.Tests
         [Theory]
         [InlineData("ERROR: Exception in thread \"main\" java.lang.RuntimeException", true, ProcessLogLevel.Error)]
         [InlineData("[server] ERROR: Exception during initialization", true, ProcessLogLevel.Error)]
-        [InlineData("FATAL: Could not open video stream", true, ProcessLogLevel.Error)]
+        [InlineData("FATAL: Could not open video stream", true, ProcessLogLevel.Critical)]
         [InlineData("ERROR: Could not open video stream", false, ProcessLogLevel.Error)]
-        [InlineData("CRITICAL: Device disconnected abnormally", true, ProcessLogLevel.Error)]
-        public void ClassifyLogLevel_CriticalErrors_ReturnsError(string message, bool isStderr, ProcessLogLevel expected)
+        [InlineData("CRITICAL: Device disconnected abnormally", true, ProcessLogLevel.Critical)]
+        [InlineData("TRACE: Input event dispatched", false, ProcessLogLevel.Trace)]
+        [InlineData("DEBUG: Negotiating codec", false, ProcessLogLevel.Debug)]
+        [InlineData("[Success] UHID initialized", false, ProcessLogLevel.Success)]
+        public void ClassifyLogLevel_CriticalErrors_ReturnsExpectedSeverity(string message, bool isStderr, ProcessLogLevel expected)
         {
             var level = NonBlockingProcessStream.ClassifyLogLevel(message, isStderr);
             Assert.Equal(expected, level);
@@ -62,11 +65,12 @@ namespace ScrcpyDex.Core.Tests
         {
             var now = DateTime.UtcNow;
 
-            var infoEntry = new ProcessLogEntry(now, "Normal message", ProcessLogLevel.Info);
+            var infoEntry = new ProcessLogEntry(now, "Normal message", ProcessLogLevel.Info, LogCategory.Application, LogClockSource.HostLocal);
             Assert.False(infoEntry.IsError);
             Assert.False(infoEntry.IsWarning);
             Assert.Equal(ProcessLogLevel.Info, infoEntry.Level);
-            Assert.Contains("[OUT]", infoEntry.ToString());
+            Assert.Contains("[INFO]", infoEntry.ToString());
+            Assert.Contains("[APP]", infoEntry.ToString());
 
             var warnEntry = new ProcessLogEntry(now, "Alert message", ProcessLogLevel.Warning);
             Assert.False(warnEntry.IsError);
@@ -79,6 +83,12 @@ namespace ScrcpyDex.Core.Tests
             Assert.False(errEntry.IsWarning);
             Assert.Equal(ProcessLogLevel.Error, errEntry.Level);
             Assert.Contains("[ERR]", errEntry.ToString());
+
+            var critEntry = new ProcessLogEntry(DateTimeOffset.UtcNow, "Panic failure", ProcessLogLevel.Critical, LogCategory.Session, LogClockSource.ProcessStreamUtc);
+            Assert.True(critEntry.IsError);
+            Assert.Equal(ProcessLogLevel.Critical, critEntry.Level);
+            Assert.Equal(LogClockSource.ProcessStreamUtc, critEntry.ClockSource);
+            Assert.Equal(TimeZoneInfo.Local.GetUtcOffset(critEntry.TimestampOffset.UtcDateTime), critEntry.TimestampOffset.Offset);
 
             var legacyBoolErr = new ProcessLogEntry(now, "Legacy error", true);
             Assert.True(legacyBoolErr.IsError);

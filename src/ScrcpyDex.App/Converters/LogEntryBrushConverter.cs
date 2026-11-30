@@ -20,31 +20,28 @@ using ScrcpyDex.Core.IO;
 namespace ScrcpyDex.App.Converters
 {
     /// <summary>
-    /// Converts a ProcessLogEntry or boolean to a foreground brush for terminal display.
+    /// Converts a ProcessLogEntry or ProcessLogLevel to a foreground brush for terminal display.
     /// </summary>
     public sealed class LogEntryBrushConverter : IValueConverter
     {
+        private static readonly IBrush TraceBrush = new SolidColorBrush(Color.Parse("#6E6E78"));
+        private static readonly IBrush DebugBrush = new SolidColorBrush(Color.Parse("#94A3B8"));
         private static readonly IBrush StandardBrush = new SolidColorBrush(Color.Parse("#E2E8F0"));
+        private static readonly IBrush SuccessBrush = new SolidColorBrush(Color.Parse("#34D399"));
         private static readonly IBrush WarningBrush = new SolidColorBrush(Color.Parse("#FBBF24"));
         private static readonly IBrush ErrorBrush = new SolidColorBrush(Color.Parse("#FB7185"));
+        private static readonly IBrush CriticalBrush = new SolidColorBrush(Color.Parse("#FF453A"));
 
         public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
         {
             if (value is ProcessLogEntry entry)
             {
-                if (entry.IsError) return ErrorBrush;
-                if (entry.IsWarning) return WarningBrush;
-                return StandardBrush;
+                return ConvertLevel(entry.Level);
             }
 
             if (value is ProcessLogLevel level)
             {
-                return level switch
-                {
-                    ProcessLogLevel.Error => ErrorBrush,
-                    ProcessLogLevel.Warning => WarningBrush,
-                    _ => StandardBrush
-                };
+                return ConvertLevel(level);
             }
 
             if (value is bool isError)
@@ -54,6 +51,17 @@ namespace ScrcpyDex.App.Converters
 
             return StandardBrush;
         }
+
+        private static IBrush ConvertLevel(ProcessLogLevel level) => level switch
+        {
+            ProcessLogLevel.Trace => TraceBrush,
+            ProcessLogLevel.Debug => DebugBrush,
+            ProcessLogLevel.Success => SuccessBrush,
+            ProcessLogLevel.Warning => WarningBrush,
+            ProcessLogLevel.Error => ErrorBrush,
+            ProcessLogLevel.Critical => CriticalBrush,
+            _ => StandardBrush
+        };
 
         public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
         {

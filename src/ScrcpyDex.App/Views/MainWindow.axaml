@@ -712,6 +712,24 @@
                                                LetterSpacing="0.8"
                                                Foreground="#86868B" />
 
+                                    <!-- Enable Input Forwarding -->
+                                    <Grid ColumnDefinitions="*, Auto" Height="26">
+                                        <TextBlock Text="{Binding [Input_Enabled], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <ToggleSwitch Grid.Column="1" Classes="dex-switch" IsChecked="{Binding InputEnabled}" />
+                                    </Grid>
+
+                                    <!-- Keyboard Mode Dropdown -->
+                                    <Grid ColumnDefinitions="*, 180" Height="28">
+                                        <TextBlock Text="{Binding [Input_KeyboardMode], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <ComboBox Grid.Column="1" Classes="dex-combobox"
+                                                  ItemsSource="{Binding AvailableKeyboardModes}"
+                                                  SelectedItem="{Binding SelectedKeyboardMode}"
+                                                  IsEnabled="{Binding InputEnabled}"
+                                                  HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                    </Grid>
+
                                     <!-- Mouse / Input Mode Dropdown -->
                                     <Grid ColumnDefinitions="*, 180" Height="28">
                                         <TextBlock Text="{Binding [Ui_MouseInputDriver], Source={x:Static loc:LocalizationManager.Instance}}"
@@ -719,7 +737,49 @@
                                         <ComboBox Grid.Column="1" Classes="dex-combobox"
                                                   ItemsSource="{Binding AvailableInputModes}"
                                                   SelectedItem="{Binding SelectedInputMode}"
+                                                  IsEnabled="{Binding InputEnabled}"
                                                   HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                    </Grid>
+
+                                    <!-- Shortcut / Release Key -->
+                                    <Grid ColumnDefinitions="*, 180" Height="28">
+                                        <TextBlock Text="{Binding [Input_ReleaseKey], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <ComboBox Grid.Column="1" Classes="dex-combobox"
+                                                  ItemsSource="{Binding AvailableReleaseKeys}"
+                                                  SelectedItem="{Binding SelectedReleaseKey}"
+                                                  IsEnabled="{Binding InputEnabled}"
+                                                  HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                    </Grid>
+
+                                    <!-- Mouse Sensitivity Slider -->
+                                    <Grid ColumnDefinitions="*, 135, 42" Height="28" ColumnSpacing="6">
+                                        <TextBlock Text="{Binding [Input_MouseSensitivity], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <Slider Grid.Column="1"
+                                                Minimum="0.25" Maximum="3.0" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                                                Value="{Binding MouseSensitivity}"
+                                                IsEnabled="{Binding InputEnabled}"
+                                                VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding MouseSensitivityLabel}"
+                                                   FontSize="10" FontFamily="Cascadia Code, Consolas, monospace"
+                                                   Foreground="#D0D0D7" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+
+                                    <!-- Scroll Sensitivity Slider -->
+                                    <Grid ColumnDefinitions="*, 135, 42" Height="28" ColumnSpacing="6">
+                                        <TextBlock Text="{Binding [Input_ScrollSensitivity], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <Slider Grid.Column="1"
+                                                Minimum="0.25" Maximum="3.0" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                                                Value="{Binding ScrollSensitivity}"
+                                                IsEnabled="{Binding InputEnabled}"
+                                                VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding ScrollSensitivityLabel}"
+                                                   FontSize="10" FontFamily="Cascadia Code, Consolas, monospace"
+                                                   Foreground="#D0D0D7" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
 
                                     <!-- Turn Screen Off -->
@@ -733,7 +793,14 @@
                                     <Grid ColumnDefinitions="*, Auto" Height="26">
                                         <TextBlock Text="{Binding [QuickOptions_ForwardShortcuts], Source={x:Static loc:LocalizationManager.Instance}}"
                                                    FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
-                                        <ToggleSwitch Grid.Column="1" Classes="dex-switch" IsChecked="{Binding ForwardShortcuts}" />
+                                        <ToggleSwitch Grid.Column="1" Classes="dex-switch" IsChecked="{Binding ForwardShortcuts}" IsEnabled="{Binding InputEnabled}" />
+                                    </Grid>
+
+                                    <!-- Restore Input on Reconnect -->
+                                    <Grid ColumnDefinitions="*, Auto" Height="26">
+                                        <TextBlock Text="{Binding [Input_RestoreOnReconnect], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                                        <ToggleSwitch Grid.Column="1" Classes="dex-switch" IsChecked="{Binding RestoreInputOnReconnect}" />
                                     </Grid>
 
                                     <!-- Stay Awake -->
@@ -755,6 +822,25 @@
                                         <TextBlock Text="{Binding [Ui_LaunchFullscreen], Source={x:Static loc:LocalizationManager.Instance}}"
                                                    FontSize="11" FontWeight="Medium" Foreground="#D0D0D7" VerticalAlignment="Center" />
                                         <ToggleSwitch Grid.Column="1" Classes="dex-switch" IsChecked="{Binding Fullscreen}" />
+                                    </Grid>
+
+                                    <!-- Quick Input Diagnostics & Real-Time Console -->
+                                    <Grid ColumnDefinitions="*, Auto, Auto" Height="30" ColumnSpacing="8">
+                                        <TextBlock Text="Input Diagnostics &amp; Live Console"
+                                                   FontSize="11" FontWeight="Medium" Foreground="#86868B" VerticalAlignment="Center" />
+                                        <Button Grid.Column="1"
+                                                Classes="pill-button"
+                                                Command="{Binding RunInputDiagnosticsTestCommand}"
+                                                Padding="10,0" Height="26" CornerRadius="13">
+                                            <TextBlock Text="Test Input" FontSize="10" FontWeight="SemiBold" Foreground="#FF9A3D" />
+                                        </Button>
+                                        <Button Grid.Column="2"
+                                                Classes="pill-button"
+                                                Command="{Binding OpenConsoleWindowCommand}"
+                                                Padding="10,0" Height="26" CornerRadius="13">
+                                            <TextBlock Text="{Binding [Ui_Console], Source={x:Static loc:LocalizationManager.Instance}}"
+                                                       FontSize="10" FontWeight="SemiBold" Foreground="#D0D0D7" />
+                                        </Button>
                                     </Grid>
                                 </StackPanel>
                             </Border>
