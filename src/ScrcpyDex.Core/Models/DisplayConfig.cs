@@ -71,11 +71,23 @@ namespace ScrcpyDex.Models
         [JsonPropertyName("stayAwake")]
         public bool StayAwake { get; set; } = false;
 
+        [JsonPropertyName("inputEnabled")]
+        public bool InputEnabled { get; set; } = true;
+
+        [JsonPropertyName("keyboardDriver")]
+        public string KeyboardDriver { get; set; } = "auto";
+
         [JsonPropertyName("mouseDriver")]
-        public string MouseDriver { get; set; } = "uhid";
+        public string MouseDriver { get; set; } = "auto";
 
         [JsonPropertyName("releaseKey")]
         public string ReleaseKey { get; set; } = "LeftAlt";
+
+        [JsonPropertyName("mouseSensitivity")]
+        public double MouseSensitivity { get; set; } = 1.0;
+
+        [JsonPropertyName("scrollSensitivity")]
+        public double ScrollSensitivity { get; set; } = 1.0;
 
         [JsonPropertyName("renderDriver")]
         public string? RenderDriver { get; set; } = "auto";
@@ -85,6 +97,12 @@ namespace ScrcpyDex.Models
 
         [JsonPropertyName("forwardShortcuts")]
         public bool ForwardShortcuts { get; set; } = true;
+
+        [JsonPropertyName("forwardGamepad")]
+        public bool ForwardGamepad { get; set; } = false;
+
+        [JsonPropertyName("restoreInputOnReconnect")]
+        public bool RestoreInputOnReconnect { get; set; } = true;
 
         public static DisplayConfig CreateDefault()
         {

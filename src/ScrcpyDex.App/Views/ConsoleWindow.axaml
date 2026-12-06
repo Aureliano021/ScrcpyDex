@@ -4,17 +4,17 @@
         xmlns:loc="using:ScrcpyDex.Core.Localization"
         x:Class="ScrcpyDex.App.Views.ConsoleWindow"
         x:DataType="vm:MainWindowViewModel"
-        Width="700" Height="460" MinWidth="540" MinHeight="340"
+        Width="940" Height="660" MinWidth="700" MinHeight="480"
         Title="{Binding [Console_WindowTitle], Source={x:Static loc:LocalizationManager.Instance}}"
         Icon="avares://ScrcpyDex.App/Assets/app_icon.ico"
         Background="#0E0E12"
         WindowStartupLocation="CenterScreen">
 
-    <Grid RowDefinitions="Auto,*" Margin="22" RowSpacing="16">
-        <!-- Header (AudioEspacial ExpandedWindow / CalibrationWindow Architecture) -->
-        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center">
-            <StackPanel Spacing="3">
-                <TextBlock Text="SCRCPYDEX"
+    <Grid RowDefinitions="Auto,Auto,Auto,*" Margin="20" RowSpacing="12">
+        <!-- Row 0: Header & Export / Copy / Diagnostics Actions -->
+        <Grid Grid.Row="0" ColumnDefinitions="*,Auto" VerticalAlignment="Center" ColumnSpacing="12">
+            <StackPanel Spacing="2">
+                <TextBlock Text="SCRCPYDEX REAL-TIME DIAGNOSTICS"
                            FontSize="10"
                            FontWeight="SemiBold"
                            LetterSpacing="1"
@@ -24,51 +24,186 @@
                            FontWeight="SemiBold"
                            Foreground="#F5F5F7" />
                 <TextBlock Text="{Binding [Console_Subtitle], Source={x:Static loc:LocalizationManager.Instance}}"
-                           FontSize="11.5"
+                           FontSize="11"
                            Foreground="#86868B" />
             </StackPanel>
 
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Classes="pill-button"
+                        Command="{Binding RunInputDiagnosticsTestCommand}"
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
+                    <TextBlock Text="Test Input" FontSize="10" FontWeight="SemiBold" Foreground="#FF9A3D" />
+                </Button>
+
                 <Button Classes="pill-button"
                         Command="{Binding CopyCliCommandCommand}"
-                        Padding="12,0"
-                        Height="30"
-                        CornerRadius="15">
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
                     <TextBlock Text="{Binding [Console_CopyCli], Source={x:Static loc:LocalizationManager.Instance}}"
-                               FontSize="10"
-                               FontWeight="SemiBold"
-                               LetterSpacing="0.4"
-                               Foreground="#D0D0D7" />
+                               FontSize="10" FontWeight="SemiBold" LetterSpacing="0.3" Foreground="#D0D0D7" />
+                </Button>
+
+                <Button Classes="pill-button"
+                        Click="OnCopySelectedClicked"
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
+                    <TextBlock Text="Copy Selected" FontSize="10" FontWeight="SemiBold" Foreground="#D0D0D7" />
                 </Button>
 
                 <Button Classes="pill-button"
                         Command="{Binding CopyTerminalLogsCommand}"
-                        Padding="12,0"
-                        Height="30"
-                        CornerRadius="15">
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
                     <TextBlock Text="{Binding [Console_CopyLogs], Source={x:Static loc:LocalizationManager.Instance}}"
-                               FontSize="10"
-                               FontWeight="SemiBold"
-                               LetterSpacing="0.4"
-                               Foreground="#D0D0D7" />
+                               FontSize="10" FontWeight="SemiBold" LetterSpacing="0.3" Foreground="#D0D0D7" />
+                </Button>
+
+                <Button Classes="pill-button"
+                        Command="{Binding ExportLogsTxtCommand}"
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
+                    <TextBlock Text="Export TXT" FontSize="10" FontWeight="SemiBold" Foreground="#34D399" />
+                </Button>
+
+                <Button Classes="pill-button"
+                        Command="{Binding ExportLogsJsonCommand}"
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,6,4">
+                    <TextBlock Text="Export JSON" FontSize="10" FontWeight="SemiBold" Foreground="#60A5FA" />
                 </Button>
 
                 <Button Classes="pill-button"
                         Command="{Binding ClearLogsCommand}"
-                        Padding="12,0"
-                        Height="30"
-                        CornerRadius="15">
+                        Padding="11,0" Height="28" CornerRadius="14" Margin="0,0,0,4">
                     <TextBlock Text="{Binding [Action_Clear], Source={x:Static loc:LocalizationManager.Instance}}"
-                               FontSize="10"
-                               FontWeight="SemiBold"
-                               LetterSpacing="0.4"
-                               Foreground="#86868B" />
+                               FontSize="10" FontWeight="SemiBold" LetterSpacing="0.3" Foreground="#86868B" />
                 </Button>
-            </StackPanel>
+            </WrapPanel>
         </Grid>
 
-        <!-- Terminal Stream Card -->
+        <!-- Row 1: Search, Severity Filter, Auto-Scroll, Privacy Redaction, Dashboard Toggle -->
         <Border Grid.Row="1"
+                Background="#15151B"
+                BorderBrush="#26262F"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="10,7">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                <TextBox Grid.Column="0"
+                         Text="{Binding ConsoleSearchQuery}"
+                         Watermark="Search logs (device, UHID, SDK, keyboard, mouse, ADB, error, PID)..."
+                         FontSize="11.5"
+                         Background="#0E0E13"
+                         BorderBrush="#2E2E38"
+                         Foreground="#F5F5F7"
+                         Height="30" />
+
+                <ComboBox Grid.Column="1"
+                          Classes="dex-combobox"
+                          ItemsSource="{Binding AvailableLogLevelFilters}"
+                          SelectedItem="{Binding SelectedLogLevelFilter}"
+                          MinWidth="128"
+                          Height="30"
+                          VerticalAlignment="Center" />
+
+                <ToggleButton Grid.Column="2"
+                              IsChecked="{Binding AutoScrollEnabled}"
+                              Height="30"
+                              Padding="10,0"
+                              CornerRadius="8"
+                              Background="#1F1F28"
+                              BorderBrush="#2E2E38"
+                              BorderThickness="1">
+                    <TextBlock Text="Auto-Scroll" FontSize="10.5" FontWeight="SemiBold" Foreground="#D0D0D7" VerticalAlignment="Center" />
+                </ToggleButton>
+
+                <ToggleButton Grid.Column="3"
+                              IsChecked="{Binding RedactSensitiveLogs}"
+                              Height="30"
+                              Padding="10,0"
+                              CornerRadius="8"
+                              Background="#1F1F28"
+                              BorderBrush="#2E2E38"
+                              BorderThickness="1"
+                              ToolTip.Tip="Redact serial numbers, non-loopback IPs, and host usernames when viewing/exporting logs">
+                    <TextBlock Text="Privacy Mask" FontSize="10.5" FontWeight="SemiBold" Foreground="#34D399" VerticalAlignment="Center" />
+                </ToggleButton>
+
+                <Button Grid.Column="4"
+                        Classes="pill-button"
+                        Command="{Binding ToggleDiagnosticsPanelCommand}"
+                        Height="30"
+                        Padding="10,0"
+                        CornerRadius="8">
+                    <TextBlock Text="Live Dashboard" FontSize="10.5" FontWeight="SemiBold" Foreground="#F5F5F7" />
+                </Button>
+            </Grid>
+        </Border>
+
+        <!-- Row 2: Collapsible Live System Diagnostics Dashboard -->
+        <Border Grid.Row="2"
+                IsVisible="{Binding IsDiagnosticsPanelExpanded}"
+                Background="#13131A"
+                BorderBrush="#2A2A34"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="12,10">
+            <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="14">
+                <!-- Connection Diagnostics -->
+                <StackPanel Grid.Column="0" Spacing="3">
+                    <TextBlock Text="CONNECTION DIAGNOSTICS" FontSize="9" FontWeight="Bold" LetterSpacing="0.8" Foreground="#FF7A00" />
+                    <TextBlock Text="{Binding DiagAdbStatus, StringFormat='ADB: {0}'}" FontSize="10.5" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagAdbVersion, StringFormat='Version: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagDeviceStatus, StringFormat='Target: {0}'}" FontSize="10.5" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagUsbStatus, StringFormat='USB: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagWirelessStatus, StringFormat='Wi-Fi: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+
+                <!-- Input Diagnostics -->
+                <StackPanel Grid.Column="1" Spacing="3">
+                    <TextBlock Text="INPUT DIAGNOSTICS" FontSize="9" FontWeight="Bold" LetterSpacing="0.8" Foreground="#34D399" />
+                    <TextBlock Text="{Binding DiagPhysicalKeyboardStatus, StringFormat='Kbd HID: {0}'}" FontSize="10" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagPhysicalMouseStatus, StringFormat='Mouse HID: {0}'}" FontSize="10" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="Modes: K={0} | M={1}">
+                                <Binding Path="DiagKeyboardTransport" />
+                                <Binding Path="DiagMouseTransport" />
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                    <TextBlock Text="{Binding DiagUhidStatus, StringFormat='UHID: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis">
+                        <TextBlock.Text>
+                            <MultiBinding StringFormat="Events: K={0} | M={1} | Err={2}">
+                                <Binding Path="DiagKeyboardEventCount" />
+                                <Binding Path="DiagMouseEventCount" />
+                                <Binding Path="DiagInputErrorCount" />
+                            </MultiBinding>
+                        </TextBlock.Text>
+                    </TextBlock>
+                </StackPanel>
+
+                <!-- Streaming Diagnostics -->
+                <StackPanel Grid.Column="2" Spacing="3">
+                    <TextBlock Text="STREAMING DIAGNOSTICS" FontSize="9" FontWeight="Bold" LetterSpacing="0.8" Foreground="#60A5FA" />
+                    <TextBlock Text="{Binding DiagStreamingStatus, StringFormat='Stream: {0}'}" FontSize="10.5" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagSdkFallbackStatus, StringFormat='SDK Fallback: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagInputForwardingState, StringFormat='Forwarding: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagRendererName, StringFormat='Renderer: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagDecoderName, StringFormat='Decoder: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+
+                <!-- Process & Lifecycle Diagnostics -->
+                <StackPanel Grid.Column="3" Spacing="3">
+                    <TextBlock Text="PROCESS &amp; LIFECYCLE" FontSize="9" FontWeight="Bold" LetterSpacing="0.8" Foreground="#FFAA00" />
+                    <TextBlock Text="{Binding DiagMainAppStatus, StringFormat='Host: {0}'}" FontSize="10" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagScrcpyProcessStatus, StringFormat='scrcpy: {0}'}" FontSize="10" Foreground="#D0D0D7" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagAdbProcessStatus, StringFormat='ADB: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagSessionLifecycleState, StringFormat='State: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagLastShutdownReason, StringFormat='Last Stop: {0}'}" FontSize="10" Foreground="#86868B" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Text="{Binding DiagProcessTiming}" FontSize="9.5" Foreground="#6F7682" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Row 3: Terminal Stream Card -->
+        <Border Grid.Row="3"
                 Background="#111115"
                 BorderBrush="#2B2B33"
                 BorderThickness="1"
@@ -88,10 +223,14 @@
                                      Margin="0,0,0,10">
                     <SelectableTextBlock.ContextMenu>
                         <ContextMenu>
+                            <MenuItem Header="Copy Selected" Click="OnCopySelectedClicked" />
                             <MenuItem Header="{Binding [Console_CopyLogs], Source={x:Static loc:LocalizationManager.Instance}}"
                                       Command="{Binding CopyTerminalLogsCommand}" />
                             <MenuItem Header="{Binding [Console_CopyCli], Source={x:Static loc:LocalizationManager.Instance}}"
                                       Command="{Binding CopyCliCommandCommand}" />
+                            <Separator />
+                            <MenuItem Header="Export Logs (TXT)" Command="{Binding ExportLogsTxtCommand}" />
+                            <MenuItem Header="Export Logs (JSON)" Command="{Binding ExportLogsJsonCommand}" />
                             <Separator />
                             <MenuItem Header="{Binding [Action_Clear], Source={x:Static loc:LocalizationManager.Instance}}"
                                       Command="{Binding ClearLogsCommand}" />

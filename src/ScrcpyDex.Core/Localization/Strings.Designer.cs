@@ -410,5 +410,10 @@ namespace ScrcpyDex.Core.Localization
         public static string Doctor_SummaryErrors => LocalizationManager.Instance.GetString(nameof(Doctor_SummaryErrors));
         public static string Doctor_SummaryWarnings => LocalizationManager.Instance.GetString(nameof(Doctor_SummaryWarnings));
         public static string Doctor_SummaryPassed => LocalizationManager.Instance.GetString(nameof(Doctor_SummaryPassed));
+        public static string Input_Enabled => LocalizationManager.Instance.GetString(nameof(Input_Enabled));
+        public static string Input_KeyboardMode => LocalizationManager.Instance.GetString(nameof(Input_KeyboardMode));
+        public static string Input_MouseSensitivity => LocalizationManager.Instance.GetString(nameof(Input_MouseSensitivity));
+        public static string Input_ScrollSensitivity => LocalizationManager.Instance.GetString(nameof(Input_ScrollSensitivity));
+        public static string Input_RestoreOnReconnect => LocalizationManager.Instance.GetString(nameof(Input_RestoreOnReconnect));
     }
 }

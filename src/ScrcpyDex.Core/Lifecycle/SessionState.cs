@@ -1,4 +1,4 @@
-﻿// Copyright 2026 Aureliano Peixoto and ScrcpyDeX Contributors
+// Copyright 2026 Aureliano Peixoto and ScrcpyDeX Contributors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,6 +37,17 @@ namespace ScrcpyDex.Core.Lifecycle
         ProcessExited,
         ErrorOccurred,
         Reset
+    }
+
+    public enum SessionShutdownReason
+    {
+        None,
+        UserStop,
+        DeviceDisconnected,
+        ScrcpyCrash,
+        ApplicationExit,
+        ConnectionTimeout,
+        UnexpectedProcessTermination
     }
 
     public sealed class SessionStateTransitionEventArgs : EventArgs

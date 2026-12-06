@@ -23,6 +23,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using ScrcpyDex.Core.Adb;
+using ScrcpyDex.Core.Diagnostics;
 using ScrcpyDex.Core.IO;
 using ScrcpyDex.Core.Lifecycle;
 using ScrcpyDex.Core.Platform;
@@ -53,6 +54,14 @@ namespace ScrcpyDex.Services
         Task<bool> ConnectWirelessDeviceAsync(string host, int port, CancellationToken ct = default);
         Task<bool> DisconnectWirelessDeviceAsync(string targetSerial, CancellationToken ct = default);
         Task<IReadOnlyList<MdnsAdbServiceEndpoint>> GetMdnsServicesAsync(CancellationToken ct = default);
+        Task<int?> GetAndroidSdkVersionAsync(string serial, CancellationToken ct = default) => Task.FromResult<int?>(null);
+        Task<int?> GetPointerSpeedAsync(string serial, CancellationToken ct = default) => Task.FromResult<int?>(null);
+        Task<bool> SetPointerSpeedAsync(string serial, int speed, CancellationToken ct = default) => Task.FromResult(false);
+        Task<UhidVerificationResult> VerifyUhidInputDevicesAsync(string serial, CancellationToken ct = default) =>
+            Task.FromResult(new UhidVerificationResult(false, false, false, false, "Not verified"));
+        Task<bool> IsSplitDesktopDisplayActiveAsync(string serial, int displayId, CancellationToken ct = default) =>
+            Task.FromResult(false);
+        Task<string?> GetAdbVersionAsync(CancellationToken ct = default) => Task.FromResult<string?>(null);
         void ResetResilienceState();
     }
 
@@ -65,6 +74,7 @@ namespace ScrcpyDex.Services
         private readonly IProcessLifetimeManager _jobTracker;
         private readonly AdbResilienceService _resilience;
         private readonly ConcurrentDictionary<string, byte> _knownTlsEndpoints = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _wirelessTransitionLock = new(1, 1);
         private Process? _activatorProcess;
         private NonBlockingProcessStream? _activatorStream;
 
@@ -316,35 +326,36 @@ namespace ScrcpyDex.Services
 
         /// <summary>
         /// Robust parser for Samsung DeX display IDs extracted from Android dumpsys display output.
+        /// Strictly prioritizes ScrcpyDeX / Samsung DeX / server activation tokens and ignores dormant "Desktop" displays.
         /// </summary>
         public static int? ParseDeXDisplayId(string dumpsysOutput)
         {
             if (string.IsNullOrWhiteSpace(dumpsysOutput)) return null;
 
-            // Pattern 1: DisplayInfo{"ScrcpyDeX", displayId 2, ...} or {"Samsung DeX", displayId 2}
-            var match1 = Regex.Match(dumpsysOutput, @"DisplayInfo\{""(?:ScrcpyDeX|Samsung DeX|Desktop)[^""]*"",\s*displayId\s+(\d+)", RegexOptions.IgnoreCase);
+            // Priority 1: Authoritative server activation output tokens (DisplayWatch strictly filters ScrcpyDeX)
+            var matchServer = Regex.Match(dumpsysOutput, @"(?:DEX_ACTIVATED_DISPLAY_ID|ready for streaming!\s*ID)=(\d+)", RegexOptions.IgnoreCase);
+            if (matchServer.Success && int.TryParse(matchServer.Groups[1].Value, out int idServer))
+                return idServer;
+
+            // Priority 2: DisplayInfo{"ScrcpyDeX", displayId 48, ...} or {"Samsung DeX", displayId ...}
+            var match1 = Regex.Match(dumpsysOutput, @"DisplayInfo\{""(?:ScrcpyDeX|Samsung DeX)[^""]*"",\s*displayId\s+(\d+)", RegexOptions.IgnoreCase);
             if (match1.Success && int.TryParse(match1.Groups[1].Value, out int id1))
                 return id1;
 
-            // Pattern 2: Display 2: ... mPrimaryDisplayDevice=ScrcpyDeX or name="ScrcpyDeX"
+            // Priority 3: Display 48: ... mPrimaryDisplayDevice=ScrcpyDeX or name="ScrcpyDeX"
             var match2 = Regex.Match(dumpsysOutput, @"Display\s+(\d+)[\s\S]*?(?:mPrimaryDisplayDevice=ScrcpyDeX|name=""ScrcpyDeX""|name=""Samsung DeX"")", RegexOptions.IgnoreCase);
             if (match2.Success && int.TryParse(match2.Groups[1].Value, out int id2))
                 return id2;
 
-            // Pattern 3: DisplayDeviceInfo{"ScrcpyDeX"... displayId = 2 or displayId 2
-            var match3 = Regex.Match(dumpsysOutput, @"DisplayDeviceInfo\{""(?:ScrcpyDeX|Samsung DeX|Desktop)""[^}]*?displayId\s*[:=]?\s*(\d+)", RegexOptions.IgnoreCase);
+            // Priority 4: DisplayDeviceInfo{"ScrcpyDeX"... displayId = 48 or displayId 48
+            var match3 = Regex.Match(dumpsysOutput, @"DisplayDeviceInfo\{""(?:ScrcpyDeX|Samsung DeX)""[^}]*?displayId\s*[:=]?\s*(\d+)", RegexOptions.IgnoreCase);
             if (match3.Success && int.TryParse(match3.Groups[1].Value, out int id3))
                 return id3;
 
-            // Pattern 4: mDisplayId=2 ... ScrcpyDeX
+            // Priority 5: mDisplayId=48 ... ScrcpyDeX
             var match4 = Regex.Match(dumpsysOutput, @"mDisplayId=(\d+)[\s\S]{1,200}?(?:ScrcpyDeX|Samsung DeX)", RegexOptions.IgnoreCase);
             if (match4.Success && int.TryParse(match4.Groups[1].Value, out int id4))
                 return id4;
-
-            // Pattern 5: Server activation standard output log tokens
-            var match5 = Regex.Match(dumpsysOutput, @"(?:DEX_ACTIVATED_DISPLAY_ID|ready for streaming!\s*ID)=(\d+)", RegexOptions.IgnoreCase);
-            if (match5.Success && int.TryParse(match5.Groups[1].Value, out int id5))
-                return id5;
 
             return null;
         }
@@ -406,7 +417,7 @@ namespace ScrcpyDex.Services
             // Assign spawned process directly to Windows Job Object
             _jobTracker.AssignProcess(proc);
 
-            var stream = new NonBlockingProcessStream(1024);
+            var stream = new NonBlockingProcessStream(1024, LogCategory.Adb);
             int? detectedId = null;
 
             stream.EntryReceived += entry =>
@@ -441,7 +452,152 @@ namespace ScrcpyDex.Services
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
 
+            // 5. Check whether One UI 7 split-display mode is active:
+            // On One UI 7 (Android 15), ScrcpyDeX (e.g. displayId 79) acts as the Wi-Fi trigger display
+            // whose own layerStack has mHasContent=false (black screen or frozen "Samsung DeX" loading splash),
+            // while Samsung DesktopModeService boots the real rendered DeX desktop onto Display 2 ("Desktop",
+            // state ON, mHasContent=true) ~1.5-2.5s after activation.
+            if (detectedId.HasValue)
+            {
+                var splitSw = Stopwatch.StartNew();
+                TimeSpan splitTimeout = TimeSpan.FromMilliseconds(4000);
+                while (splitSw.Elapsed < splitTimeout && !ct.IsCancellationRequested)
+                {
+                    var dumpRes = await _resilience.ExecuteWithRetryAsync(
+                        $"-s {serial} shell dumpsys display",
+                        maxRetries: 1,
+                        timeout: TimeSpan.FromSeconds(5),
+                        ct: ct).ConfigureAwait(false);
+
+                    if (dumpRes.Succeeded && !string.IsNullOrWhiteSpace(dumpRes.Output))
+                    {
+                        int? splitDesktopId = ParseActiveSplitDesktopDisplayId(dumpRes.Output);
+                        if (splitDesktopId.HasValue)
+                        {
+                            return splitDesktopId.Value;
+                        }
+
+                        if (IsScrcpyDeXDisplayWithContent(dumpRes.Output, detectedId.Value))
+                        {
+                            return detectedId.Value;
+                        }
+                    }
+
+                    await Task.Delay(300, ct).ConfigureAwait(false);
+                }
+            }
+
             return detectedId;
+        }
+
+        /// <summary>
+        /// Checks dumpsys display for an active Samsung One UI 7 split Desktop display (e.g. "Desktop", displayId 2)
+        /// that has mHasContent=true and state ON alongside an active ScrcpyDeX Wi-Fi trigger display.
+        /// Ignores dormant "Desktop" displays when state is OFF or mHasContent=false.
+        /// </summary>
+        public static int? ParseActiveSplitDesktopDisplayId(string dumpsysOutput)
+        {
+            if (string.IsNullOrWhiteSpace(dumpsysOutput))
+            {
+                return null;
+            }
+
+            bool hasScrcpyDeX = dumpsysOutput.Contains("ScrcpyDeX", StringComparison.OrdinalIgnoreCase);
+            if (!hasScrcpyDeX)
+            {
+                return null;
+            }
+
+            // Inspect Logical Display sections: "Display <id>:"
+            var blocks = Regex.Split(dumpsysOutput, @"(?m)(?=^\s*Display\s+\d+:)");
+            foreach (string block in blocks)
+            {
+                var headerMatch = Regex.Match(block, @"^\s*Display\s+(\d+):");
+                if (!headerMatch.Success || !int.TryParse(headerMatch.Groups[1].Value, out int dispId) || dispId <= 0)
+                {
+                    continue;
+                }
+
+                bool isDesktopDisplay =
+                    block.Contains("mPrimaryDisplayDevice=Desktop", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(block, @"DisplayInfo\{""Desktop""", RegexOptions.IgnoreCase);
+
+                if (!isDesktopDisplay)
+                {
+                    continue;
+                }
+
+                bool hasContent = Regex.IsMatch(block, @"\bmHasContent=true\b", RegexOptions.IgnoreCase);
+                bool stateOn = Regex.IsMatch(block, @"\bstate\s+ON\b", RegexOptions.IgnoreCase);
+                if (hasContent && stateOn)
+                {
+                    return dispId;
+                }
+            }
+
+            return null;
+        }
+
+        public static bool IsScrcpyDeXDisplayWithContent(string dumpsysOutput, int scrcpyDexDisplayId)
+        {
+            if (string.IsNullOrWhiteSpace(dumpsysOutput) || scrcpyDexDisplayId <= 0)
+            {
+                return false;
+            }
+
+            var blocks = Regex.Split(dumpsysOutput, @"(?m)(?=^\s*Display\s+\d+:)");
+            foreach (string block in blocks)
+            {
+                var headerMatch = Regex.Match(block, @"^\s*Display\s+(\d+):");
+                if (!headerMatch.Success || !int.TryParse(headerMatch.Groups[1].Value, out int dispId) || dispId != scrcpyDexDisplayId)
+                {
+                    continue;
+                }
+
+                bool isScrcpyDeX =
+                    block.Contains("mPrimaryDisplayDevice=ScrcpyDeX", StringComparison.OrdinalIgnoreCase) ||
+                    block.Contains("DisplayInfo{\"ScrcpyDeX\"", StringComparison.OrdinalIgnoreCase);
+
+                if (!isScrcpyDeX)
+                {
+                    return false;
+                }
+
+                bool hasContent = Regex.IsMatch(block, @"\bmHasContent=true\b", RegexOptions.IgnoreCase);
+                bool stateOn = Regex.IsMatch(block, @"\bstate\s+ON\b", RegexOptions.IgnoreCase);
+                return hasContent && stateOn;
+            }
+
+            return false;
+        }
+
+        public async Task<bool> IsSplitDesktopDisplayActiveAsync(string serial, int displayId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(serial) || displayId <= 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                var result = await _resilience.ExecuteWithRetryAsync(
+                    $"-s {serial} shell dumpsys display",
+                    maxRetries: 1,
+                    timeout: TimeSpan.FromSeconds(5),
+                    ct: ct).ConfigureAwait(false);
+
+                if (!result.Succeeded || string.IsNullOrWhiteSpace(result.Output))
+                {
+                    return false;
+                }
+
+                int? splitId = ParseActiveSplitDesktopDisplayId(result.Output);
+                return splitId.HasValue && splitId.Value == displayId;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -496,6 +652,135 @@ namespace ScrcpyDex.Services
             {
                 return false;
             }
+        }
+
+        public async Task<int?> GetAndroidSdkVersionAsync(string serial, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(serial)) return null;
+
+            try
+            {
+                var result = await _resilience.ExecuteDirectAsync(
+                    $"-s {serial.Trim()} shell getprop ro.build.version.sdk",
+                    TimeSpan.FromSeconds(3),
+                    ct).ConfigureAwait(false);
+
+                if (result.Succeeded && int.TryParse(result.Output?.Trim(), out int sdk) && sdk > 0)
+                {
+                    return sdk;
+                }
+            }
+            catch
+            {
+                // Best effort query
+            }
+
+            return null;
+        }
+
+        public async Task<int?> GetPointerSpeedAsync(string serial, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(serial)) return null;
+
+            try
+            {
+                var result = await _resilience.ExecuteDirectAsync(
+                    $"-s {serial.Trim()} shell settings get system pointer_speed",
+                    TimeSpan.FromSeconds(3),
+                    ct).ConfigureAwait(false);
+
+                if (result.Succeeded && int.TryParse(result.Output?.Trim(), out int speed))
+                {
+                    return Math.Clamp(speed, -7, 7);
+                }
+            }
+            catch
+            {
+                // Best effort query
+            }
+
+            return null;
+        }
+
+        public async Task<bool> SetPointerSpeedAsync(string serial, int speed, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(serial)) return false;
+            int clamped = Math.Clamp(speed, -7, 7);
+
+            try
+            {
+                var result = await _resilience.ExecuteDirectAsync(
+                    $"-s {serial.Trim()} shell settings put system pointer_speed {clamped}",
+                    TimeSpan.FromSeconds(3),
+                    ct).ConfigureAwait(false);
+
+                return result.Succeeded;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Maps a host mouse sensitivity multiplier (0.25x - 3.0x) to Android's system pointer_speed (-7 to +7).
+        /// </summary>
+        public static int MapSensitivityToAndroidPointerSpeed(double sensitivity)
+        {
+            double clamped = Math.Clamp(sensitivity, 0.25, 3.0);
+            if (Math.Abs(clamped - 1.0) < 0.05) return 0;
+
+            if (clamped < 1.0)
+            {
+                // 0.25 -> -7, 1.0 -> 0
+                return (int)Math.Round((clamped - 1.0) / 0.75 * 7.0);
+            }
+
+            // 1.0 -> 0, 3.0 -> +7
+            return (int)Math.Round((clamped - 1.0) / 2.0 * 7.0);
+        }
+
+        public async Task<UhidVerificationResult> VerifyUhidInputDevicesAsync(string serial, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(serial))
+            {
+                return new UhidVerificationResult(false, false, false, false, "No serial provided.");
+            }
+
+            try
+            {
+                var result = await _resilience.ExecuteDirectAsync(
+                    $"-s {serial.Trim()} shell dumpsys input",
+                    TimeSpan.FromSeconds(4),
+                    ct).ConfigureAwait(false);
+
+                if (!result.Succeeded || string.IsNullOrWhiteSpace(result.Output))
+                {
+                    return new UhidVerificationResult(false, false, false, false, "Failed to query dumpsys input.");
+                }
+
+                return InputDiagnosticsService.ParseDumpsysInputForScrcpy(result.Output);
+            }
+            catch (Exception ex)
+            {
+                return new UhidVerificationResult(false, false, false, false, $"dumpsys input check failed: {ex.Message}");
+            }
+        }
+
+        public async Task<string?> GetAdbVersionAsync(CancellationToken ct = default)
+        {
+            try
+            {
+                var result = await _resilience.ExecuteDirectAsync("version", TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                if (result.Succeeded && !string.IsNullOrWhiteSpace(result.Output))
+                {
+                    var match = Regex.Match(result.Output, @"Android Debug Bridge version\s+(\S+)", RegexOptions.IgnoreCase);
+                    return match.Success ? match.Groups[1].Value : result.Output.Split('\n')[0].Trim();
+                }
+            }
+            catch { }
+
+            return null;
         }
 
         /// <summary>
@@ -642,7 +927,7 @@ namespace ScrcpyDex.Services
                 }
             }
 
-            // Poll dumpsys adb briefly until tls_port appears
+            // Poll dumpsys adb and /proc/net/tcp6 briefly until tls_port appears (Android 15 One UI 7 omits tls_port from dumpsys adb)
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 if (attempt > 0 || !isEnabled)
@@ -661,6 +946,37 @@ namespace ScrcpyDex.Services
                     if (port.HasValue)
                     {
                         return port;
+                    }
+                }
+
+                // Inspect on-device servicediscovery & adbd listening sockets when dumpsys adb omits tls_port (One UI 7)
+                var nsdRes = await _resilience.ExecuteDirectAsync(
+                    $"-s {usbSerial} shell dumpsys servicediscovery",
+                    TimeSpan.FromSeconds(5),
+                    ct).ConfigureAwait(false);
+
+                IReadOnlySet<int>? pairingPorts = null;
+                if (nsdRes.Succeeded && !string.IsNullOrWhiteSpace(nsdRes.Output))
+                {
+                    int? nsdConnectPort = ParseTlsConnectPortFromServiceDiscovery(nsdRes.Output);
+                    if (nsdConnectPort.HasValue)
+                    {
+                        return nsdConnectPort;
+                    }
+                    pairingPorts = ParsePairingPortsFromServiceDiscovery(nsdRes.Output);
+                }
+
+                var procNetRes = await _resilience.ExecuteDirectAsync(
+                    $"-s {usbSerial} shell \"cat /proc/net/tcp6 /proc/net/tcp 2>/dev/null\"",
+                    TimeSpan.FromSeconds(4),
+                    ct).ConfigureAwait(false);
+
+                if (procNetRes.Succeeded && !string.IsNullOrWhiteSpace(procNetRes.Output))
+                {
+                    int? procPort = ParseWildcardAdbdTlsPortFromProcNetTcp(procNetRes.Output, pairingPorts);
+                    if (procPort.HasValue)
+                    {
+                        return procPort;
                     }
                 }
             }
@@ -696,65 +1012,29 @@ namespace ScrcpyDex.Services
                 return new WirelessTransitionResult(false, null, null, port, $"Invalid TCP/IP port: {port}.");
             }
 
-            _resilience.ResetCircuitBreaker();
-
-            // Step 1: Reuse an existing native TLS (_adb-tls-connect._tcp) target for the same hardware serial if present
-            var currentDevices = await GetConnectedDevicesAsync(ct).ConfigureAwait(false);
-            var existingTls = currentDevices.FirstOrDefault(d =>
-                d.IsConnected &&
-                d.IsWireless &&
-                d.IsTlsWireless &&
-                string.Equals(d.HardwareSerial, usbSerial, StringComparison.OrdinalIgnoreCase));
-
-            if (existingTls != null)
+            await _wirelessTransitionLock.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                var strayTcpIp = currentDevices.FirstOrDefault(d =>
-                    d.IsLegacyTcpIp &&
-                    string.Equals(d.HardwareSerial, usbSerial, StringComparison.OrdinalIgnoreCase));
-                if (strayTcpIp != null)
+                _resilience.ResetCircuitBreaker();
+
+                string cleanUsbSerial = usbSerial.Trim();
+                string hardwareSerial = await GetHardwareSerialAsync(cleanUsbSerial, ct).ConfigureAwait(false) ?? cleanUsbSerial;
+
+                // Step 1: Reuse an existing connected native TLS target for the same hardware serial (zero disruption)
+                var currentDevices = await GetConnectedDevicesAsync(ct).ConfigureAwait(false);
+                var existingTls = currentDevices.FirstOrDefault(d =>
+                    d.IsConnected &&
+                    d.IsWireless &&
+                    d.IsTlsWireless &&
+                    (string.Equals(d.HardwareSerial, hardwareSerial, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(d.HardwareSerial, cleanUsbSerial, StringComparison.OrdinalIgnoreCase)));
+
+                if (existingTls != null)
                 {
-                    await DisableTcpIpModeAsync(null, strayTcpIp.Serial, ct).ConfigureAwait(false);
-                }
-
-                return new WirelessTransitionResult(
-                    true,
-                    existingTls.Serial,
-                    null,
-                    0,
-                    $"Connected wirelessly via native TLS ({existingTls.Serial}).",
-                    IsTls: true);
-            }
-
-            string? ip = await GetDeviceLanIpAddressAsync(usbSerial, ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(ip))
-            {
-                return new WirelessTransitionResult(
-                    false,
-                    null,
-                    null,
-                    port,
-                    "Could not determine device Wi-Fi IP address. Ensure the phone is connected to the same Wi-Fi network.");
-            }
-
-            // Step 2: Prefer native Android Wireless Debugging TLS port (works even when mDNS is blocked)
-            int? tlsPort = await GetWirelessTlsPortAsync(usbSerial, ct).ConfigureAwait(false);
-            if (tlsPort.HasValue && tlsPort.Value is >= 1 and <= 65535)
-            {
-                string tlsTarget = $"{ip}:{tlsPort.Value}";
-                var tlsConnectResult = await _resilience.ExecuteDirectAsync(
-                    $"connect {tlsTarget}",
-                    TimeSpan.FromSeconds(6),
-                    ct).ConfigureAwait(false);
-
-                string tlsOut = string.IsNullOrWhiteSpace(tlsConnectResult.Output) ? tlsConnectResult.Error : tlsConnectResult.Output;
-                if (tlsConnectResult.Succeeded && IsAdbConnectSuccess(tlsOut))
-                {
-                    _knownTlsEndpoints[tlsTarget] = 1;
-                    _resilience.ResetCircuitBreaker();
-
+                    _knownTlsEndpoints[existingTls.Serial] = 1;
                     var strayTcpIp = currentDevices.FirstOrDefault(d =>
                         d.IsLegacyTcpIp &&
-                        string.Equals(d.HardwareSerial, usbSerial, StringComparison.OrdinalIgnoreCase));
+                        string.Equals(d.HardwareSerial, hardwareSerial, StringComparison.OrdinalIgnoreCase));
                     if (strayTcpIp != null)
                     {
                         await DisableTcpIpModeAsync(null, strayTcpIp.Serial, ct).ConfigureAwait(false);
@@ -762,67 +1042,221 @@ namespace ScrcpyDex.Services
 
                     return new WirelessTransitionResult(
                         true,
-                        tlsTarget,
-                        ip,
-                        tlsPort.Value,
-                        $"Connected wirelessly via TLS to {tlsTarget}.",
+                        existingTls.Serial,
+                        null,
+                        0,
+                        $"Connected wirelessly via native TLS ({existingTls.Serial}).",
                         IsTls: true);
                 }
-            }
 
-            // Step 3: Fallback to legacy non-TLS TCP/IP mode (port 5555)
-            var tcpipResult = await _resilience.ExecuteDirectAsync(
-                $"-s {usbSerial} tcpip {port}",
-                TimeSpan.FromSeconds(8),
-                ct).ConfigureAwait(false);
+                string? ip = await GetDeviceLanIpAddressAsync(cleanUsbSerial, ct).ConfigureAwait(false);
 
-            if (!tcpipResult.Succeeded)
-            {
-                string detail = string.IsNullOrWhiteSpace(tcpipResult.Error) ? tcpipResult.Output : tcpipResult.Error;
-                return new WirelessTransitionResult(
-                    false,
-                    null,
-                    ip,
-                    port,
-                    $"Failed to enable ADB TCP/IP mode on port {port}: {detail}".Trim());
-            }
+                // Step 2: Prefer existing Wireless Debugging TLS connect endpoint (_adb-tls-connect._tcp + dumpsys adb tls_port).
+                // Never confuse _adb-tls-pairing._tcp with the connect port, and never fall back to tcpip 5555 on Winsock 10013.
+                var mdnsServices = await GetMdnsServicesAsync(ct).ConfigureAwait(false);
+                var bestMdnsConnect = SelectBestTlsConnectEndpoint(mdnsServices, hardwareSerial, ip);
 
-            string targetSerial = $"{ip}:{port}";
+                var tlsCandidates = new List<(string Endpoint, string? Ip, int Port)>();
+                if (bestMdnsConnect != null)
+                {
+                    string epIp = !string.IsNullOrWhiteSpace(ip) ? ip : bestMdnsConnect.IpAddress;
+                    tlsCandidates.Add(($"{epIp}:{bestMdnsConnect.Port}", epIp, bestMdnsConnect.Port));
+                    if (!string.Equals(epIp, bestMdnsConnect.IpAddress, StringComparison.OrdinalIgnoreCase))
+                    {
+                        tlsCandidates.Add(($"{bestMdnsConnect.IpAddress}:{bestMdnsConnect.Port}", bestMdnsConnect.IpAddress, bestMdnsConnect.Port));
+                    }
+                }
 
-            // adbd restarts in TCP/IP mode; retry connect briefly while the listening socket comes up
-            string lastOutput = string.Empty;
-            for (int attempt = 0; attempt < 4; attempt++)
-            {
-                int delayMs = attempt == 0 ? 1500 : 1000;
-                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                int? dumpsysTlsPort = await GetWirelessTlsPortAsync(cleanUsbSerial, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(ip) && dumpsysTlsPort.HasValue && dumpsysTlsPort.Value is >= 1 and <= 65535)
+                {
+                    string dumpsysEndpoint = $"{ip}:{dumpsysTlsPort.Value}";
+                    if (!tlsCandidates.Any(c => string.Equals(c.Endpoint, dumpsysEndpoint, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        tlsCandidates.Add((dumpsysEndpoint, ip, dumpsysTlsPort.Value));
+                    }
+                }
 
-                var connectResult = await _resilience.ExecuteDirectAsync(
-                    $"connect {targetSerial}",
-                    TimeSpan.FromSeconds(6),
+                // If mDNS appeared slightly after enabling adb_wifi_enabled, re-check once if no candidate was found yet
+                if (tlsCandidates.Count == 0)
+                {
+                    mdnsServices = await GetMdnsServicesAsync(ct).ConfigureAwait(false);
+                    bestMdnsConnect = SelectBestTlsConnectEndpoint(mdnsServices, hardwareSerial, ip);
+                    if (bestMdnsConnect != null)
+                    {
+                        string epIp = !string.IsNullOrWhiteSpace(bestMdnsConnect.IpAddress) ? bestMdnsConnect.IpAddress : (ip ?? string.Empty);
+                        if (!string.IsNullOrWhiteSpace(epIp))
+                        {
+                            tlsCandidates.Add(($"{epIp}:{bestMdnsConnect.Port}", epIp, bestMdnsConnect.Port));
+                        }
+                    }
+                }
+
+                string? lastTlsError = null;
+                foreach (var candidate in tlsCandidates)
+                {
+                    for (int attempt = 0; attempt < 2; attempt++)
+                    {
+                        if (attempt > 0)
+                        {
+                            await Task.Delay(500, ct).ConfigureAwait(false);
+                        }
+
+                        var tlsConnectResult = await _resilience.ExecuteDirectAsync(
+                            $"connect {candidate.Endpoint}",
+                            TimeSpan.FromSeconds(6),
+                            ct).ConfigureAwait(false);
+
+                        string tlsOut = string.IsNullOrWhiteSpace(tlsConnectResult.Output) ? tlsConnectResult.Error : tlsConnectResult.Output;
+                        if (tlsConnectResult.Succeeded && IsAdbConnectSuccess(tlsOut))
+                        {
+                            _knownTlsEndpoints[candidate.Endpoint] = 1;
+                            _resilience.ResetCircuitBreaker();
+
+                            var strayTcpIp = currentDevices.FirstOrDefault(d =>
+                                d.IsLegacyTcpIp &&
+                                string.Equals(d.HardwareSerial, hardwareSerial, StringComparison.OrdinalIgnoreCase));
+                            if (strayTcpIp != null)
+                            {
+                                await DisableTcpIpModeAsync(null, strayTcpIp.Serial, ct).ConfigureAwait(false);
+                            }
+
+                            return new WirelessTransitionResult(
+                                true,
+                                candidate.Endpoint,
+                                candidate.Ip,
+                                candidate.Port,
+                                $"Connected wirelessly via TLS to {candidate.Endpoint}.",
+                                IsTls: true);
+                        }
+
+                        lastTlsError = tlsOut;
+                        if (IsSocketPermissionError10013(tlsOut))
+                        {
+                            // Critical: Windows 10013 (WSAEACCES) is an OS/Firewall outbound socket block.
+                            // Do NOT restart adbd with 'adb tcpip 5555' — preserve the active USB ADB & DeX session.
+                            return new WirelessTransitionResult(
+                                false,
+                                candidate.Endpoint,
+                                candidate.Ip,
+                                candidate.Port,
+                                FormatWirelessConnectionError(candidate.Endpoint, tlsOut, isTlsAttempt: true),
+                                IsTls: true);
+                        }
+                    }
+                }
+
+                // Optional mDNS service name connection attempt if IP endpoint did not answer
+                if (bestMdnsConnect != null && !string.IsNullOrWhiteSpace(bestMdnsConnect.InstanceName))
+                {
+                    string mdnsServiceTarget = $"{bestMdnsConnect.InstanceName}._adb-tls-connect._tcp";
+                    var mdnsRes = await _resilience.ExecuteDirectAsync(
+                        $"connect {mdnsServiceTarget}",
+                        TimeSpan.FromSeconds(6),
+                        ct).ConfigureAwait(false);
+                    string mdnsOut = string.IsNullOrWhiteSpace(mdnsRes.Output) ? mdnsRes.Error : mdnsRes.Output;
+                    if (mdnsRes.Succeeded && IsAdbConnectSuccess(mdnsOut))
+                    {
+                        _knownTlsEndpoints[mdnsServiceTarget] = 1;
+                        _resilience.ResetCircuitBreaker();
+                        return new WirelessTransitionResult(
+                            true,
+                            mdnsServiceTarget,
+                            ip,
+                            bestMdnsConnect.Port,
+                            $"Connected wirelessly via TLS mDNS ({mdnsServiceTarget}).",
+                            IsTls: true);
+                    }
+                    if (IsSocketPermissionError10013(mdnsOut))
+                    {
+                        return new WirelessTransitionResult(
+                            false,
+                            mdnsServiceTarget,
+                            ip,
+                            bestMdnsConnect.Port,
+                            FormatWirelessConnectionError(mdnsServiceTarget, mdnsOut, isTlsAttempt: true),
+                            IsTls: true);
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(ip))
+                {
+                    return new WirelessTransitionResult(
+                        false,
+                        null,
+                        null,
+                        port,
+                        "Could not determine device Wi-Fi IP address. Ensure the phone is connected to the same Wi-Fi network.");
+                }
+
+                // Step 3: Legacy non-TLS TCP/IP fallback only when TLS endpoint is unavailable (never after Winsock 10013)
+                var tcpipResult = await _resilience.ExecuteDirectAsync(
+                    $"-s {cleanUsbSerial} tcpip {port}",
+                    TimeSpan.FromSeconds(8),
                     ct).ConfigureAwait(false);
 
-                lastOutput = string.IsNullOrWhiteSpace(connectResult.Output) ? connectResult.Error : connectResult.Output;
-                if (connectResult.Succeeded && IsAdbConnectSuccess(lastOutput))
+                if (!tcpipResult.Succeeded)
                 {
-                    _resilience.ResetCircuitBreaker();
+                    string detail = string.IsNullOrWhiteSpace(tcpipResult.Error) ? tcpipResult.Output : tcpipResult.Error;
                     return new WirelessTransitionResult(
-                        true,
-                        targetSerial,
+                        false,
+                        null,
                         ip,
                         port,
-                        $"Connected wirelessly (unencrypted TCP/IP) to {targetSerial}.",
-                        IsTls: false);
+                        $"Failed to enable ADB TCP/IP mode on port {port}: {detail}".Trim());
                 }
-            }
 
-            return new WirelessTransitionResult(
-                false,
-                targetSerial,
-                ip,
-                port,
-                string.IsNullOrWhiteSpace(lastOutput)
-                    ? $"Timed out connecting to {targetSerial}."
-                    : lastOutput.Trim());
+                string targetSerial = $"{ip}:{port}";
+
+                // adbd restarts in TCP/IP mode; retry connect briefly while listening socket comes up
+                string lastOutput = string.Empty;
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    int delayMs = attempt == 0 ? 1500 : 1000;
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+
+                    var connectResult = await _resilience.ExecuteDirectAsync(
+                        $"connect {targetSerial}",
+                        TimeSpan.FromSeconds(6),
+                        ct).ConfigureAwait(false);
+
+                    lastOutput = string.IsNullOrWhiteSpace(connectResult.Output) ? connectResult.Error : connectResult.Output;
+                    if (connectResult.Succeeded && IsAdbConnectSuccess(lastOutput))
+                    {
+                        _resilience.ResetCircuitBreaker();
+                        return new WirelessTransitionResult(
+                            true,
+                            targetSerial,
+                            ip,
+                            port,
+                            $"Connected wirelessly (unencrypted TCP/IP) to {targetSerial}.",
+                            IsTls: false);
+                    }
+
+                    if (IsSocketPermissionError10013(lastOutput))
+                    {
+                        return new WirelessTransitionResult(
+                            false,
+                            targetSerial,
+                            ip,
+                            port,
+                            FormatWirelessConnectionError(targetSerial, lastOutput, isTlsAttempt: false));
+                    }
+                }
+
+                return new WirelessTransitionResult(
+                    false,
+                    targetSerial,
+                    ip,
+                    port,
+                    string.IsNullOrWhiteSpace(lastOutput)
+                        ? (string.IsNullOrWhiteSpace(lastTlsError) ? $"Timed out connecting to {targetSerial}." : lastTlsError.Trim())
+                        : lastOutput.Trim());
+            }
+            finally
+            {
+                _wirelessTransitionLock.Release();
+            }
         }
 
         public async Task<bool> PairWirelessDeviceAsync(string host, int port, string pairingCode, CancellationToken ct = default)
@@ -939,7 +1373,7 @@ namespace ScrcpyDex.Services
 
             var match = Regex.Match(
                 output,
-                @"adb_wifi=\s*\{[\s\S]*?\btls_port\s*=\s*(\d{1,5})\b",
+                @"(?:adb_wifi=\s*\{[\s\S]*?\btls_port\s*[=:]\s*|mTlsPort\s*[=:]\s*)(\d{1,5})\b",
                 RegexOptions.IgnoreCase);
 
             if (match.Success && int.TryParse(match.Groups[1].Value, out int port) && port is >= 1 and <= 65535)
@@ -948,6 +1382,154 @@ namespace ScrcpyDex.Services
             }
 
             return null;
+        }
+
+        public static int? ParseTlsConnectPortFromServiceDiscovery(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output)) return null;
+
+            // Only use active connect services that have NOT been subsequently removed
+            var added = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string line in lines)
+            {
+                var addMatch = Regex.Match(
+                    line,
+                    @"Adding service name:\s*\S+,\s*type:\s*_adb-tls-connect\._tcp\b[\s\S]*?\bport:\s*(\d{1,5})\b[\s\S]*?\bwith ID\s+(\d+)",
+                    RegexOptions.IgnoreCase);
+                if (addMatch.Success && int.TryParse(addMatch.Groups[1].Value, out int port) && port is >= 1024 and <= 65535)
+                {
+                    added[addMatch.Groups[2].Value] = port;
+                    continue;
+                }
+
+                var remMatch = Regex.Match(line, @"Removing service with ID\s+(\d+)", RegexOptions.IgnoreCase);
+                if (remMatch.Success)
+                {
+                    added.Remove(remMatch.Groups[1].Value);
+                }
+            }
+
+            return added.Count > 0 ? added.Values.Last() : null;
+        }
+
+        public static IReadOnlySet<int> ParsePairingPortsFromServiceDiscovery(string output)
+        {
+            var ports = new HashSet<int>();
+            if (string.IsNullOrWhiteSpace(output)) return ports;
+
+            foreach (Match match in Regex.Matches(
+                output,
+                @"type:\s*_adb-tls-pairing\._tcp\b[\s\S]*?\bport:\s*(\d{1,5})\b",
+                RegexOptions.IgnoreCase))
+            {
+                if (int.TryParse(match.Groups[1].Value, out int port) && port is >= 1 and <= 65535)
+                {
+                    ports.Add(port);
+                }
+            }
+
+            return ports;
+        }
+
+        public static int? ParseWildcardAdbdTlsPortFromProcNetTcp(
+            string procNetOutput,
+            IReadOnlySet<int>? pairingPortsToExclude = null)
+        {
+            if (string.IsNullOrWhiteSpace(procNetOutput)) return null;
+
+            var lines = procNetOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawLine in lines)
+            {
+                string trimmed = rawLine.Trim();
+                if (trimmed.StartsWith("sl", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var cols = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+                // Linux /proc/net/tcp[6] columns: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...
+                if (cols.Length <= 7) continue;
+                if (!string.Equals(cols[3], "0A", StringComparison.OrdinalIgnoreCase)) continue; // 0A = TCP_LISTEN
+                if (!string.Equals(cols[7], "2000", StringComparison.Ordinal)) continue;      // 2000 = AID_SHELL (adbd)
+
+                int colonIdx = cols[1].LastIndexOf(':');
+                if (colonIdx <= 0 || colonIdx >= cols[1].Length - 1) continue;
+
+                string addrHex = cols[1][..colonIdx];
+                string portHex = cols[1][(colonIdx + 1)..];
+
+                // Accept only wildcard bind (:: or 0.0.0.0), excluding loopback (127.0.0.1 / ::1)
+                bool isWildcard =
+                    string.Equals(addrHex, "00000000000000000000000000000000", StringComparison.Ordinal) ||
+                    string.Equals(addrHex, "00000000", StringComparison.Ordinal);
+                if (!isWildcard) continue;
+
+                if (!int.TryParse(portHex, System.Globalization.NumberStyles.HexNumber, null, out int port)) continue;
+                if (port < 1024 || port > 65535 || port == 5555) continue;
+                if (pairingPortsToExclude != null && pairingPortsToExclude.Contains(port)) continue;
+
+                return port;
+            }
+
+            return null;
+        }
+
+        public static MdnsAdbServiceEndpoint? SelectBestTlsConnectEndpoint(
+            IReadOnlyList<MdnsAdbServiceEndpoint> endpoints,
+            string? hardwareSerial,
+            string? deviceIp)
+        {
+            if (endpoints == null || endpoints.Count == 0)
+            {
+                return null;
+            }
+
+            var connectOnly = endpoints
+                .Where(e => string.Equals(e.ServiceType, "_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase) &&
+                            e.Port is >= 1 and <= 65535)
+                .ToList();
+
+            if (connectOnly.Count == 0)
+            {
+                return null;
+            }
+
+            return connectOnly
+                .OrderByDescending(e =>
+                    !string.IsNullOrWhiteSpace(hardwareSerial) &&
+                    e.InstanceName.Contains(hardwareSerial, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(e =>
+                    !string.IsNullOrWhiteSpace(deviceIp) &&
+                    string.Equals(e.IpAddress, deviceIp, StringComparison.OrdinalIgnoreCase))
+                .FirstOrDefault();
+        }
+
+        public static bool IsSocketPermissionError10013(string? output)
+        {
+            if (string.IsNullOrWhiteSpace(output))
+            {
+                return false;
+            }
+
+            return output.Contains("(10013)", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("forbidden by its access permissions", StringComparison.OrdinalIgnoreCase) ||
+                   output.Contains("WSAEACCES", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string FormatWirelessConnectionError(string targetSerial, string? rawError, bool isTlsAttempt)
+        {
+            string trimmedRaw = string.IsNullOrWhiteSpace(rawError)
+                ? $"Failed to connect to {targetSerial}."
+                : rawError.Trim();
+
+            if (IsSocketPermissionError10013(trimmedRaw))
+            {
+                string modeLabel = isTlsAttempt ? "Wireless Debugging TLS" : "ADB TCP/IP";
+                return $"{trimmedRaw}\n\n" +
+                       $"Diagnosis (Windows Socket Error 10013 / WSAEACCES): Outbound TCP access from adb.exe to {targetSerial} ({modeLabel}) " +
+                       "was blocked by Windows Firewall outbound rules or a restricted background adb.exe server (port 5037). " +
+                       "USB ADB remains active and connected. Run 'adb kill-server' in an interactive terminal (or allow outbound LAN for adb.exe in Windows Firewall) and click Retry.";
+            }
+
+            return trimmedRaw;
         }
 
         public static IReadOnlyList<MdnsAdbServiceEndpoint> ParseMdnsServicesOutput(string output)

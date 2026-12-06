@@ -28,6 +28,7 @@ namespace ScrcpyDex.Core.IO
     {
         private readonly Channel<ProcessLogEntry> _channel;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private readonly LogCategory _category;
         private Task? _stdoutTask;
         private Task? _stderrTask;
         private bool _disposed;
@@ -36,8 +37,9 @@ namespace ScrcpyDex.Core.IO
 
         public event Action<ProcessLogEntry>? EntryReceived;
 
-        public NonBlockingProcessStream(int boundedCapacity = 2048)
+        public NonBlockingProcessStream(int boundedCapacity = 2048, LogCategory category = LogCategory.Scrcpy)
         {
+            _category = category;
             var options = new BoundedChannelOptions(boundedCapacity)
             {
                 FullMode = BoundedChannelFullMode.DropOldest,
@@ -59,6 +61,18 @@ namespace ScrcpyDex.Core.IO
             _stderrTask = Task.Run(() => PumpStreamAsync(process.StandardError, true, _cts.Token));
         }
 
+        public async Task WaitForCompletionAsync(TimeSpan? timeout = null, CancellationToken ct = default)
+        {
+            if (_stdoutTask == null && _stderrTask == null) return;
+            var all = Task.WhenAll(_stdoutTask ?? Task.CompletedTask, _stderrTask ?? Task.CompletedTask);
+            TimeSpan limit = timeout ?? TimeSpan.FromMilliseconds(500);
+            try
+            {
+                await all.WaitAsync(limit, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Classifies a stream line into an appropriate ProcessLogLevel (Info, Warning, Error)
         /// based on standard scrcpy/adb prefixes and message content.
@@ -72,12 +86,16 @@ namespace ScrcpyDex.Core.IO
 
             ReadOnlySpan<char> span = text.AsSpan().Trim();
 
-            // 1. Critical errors and exceptions
+            // 1. Critical / Fatal errors and exceptions
+            if (span.StartsWith("FATAL:", StringComparison.OrdinalIgnoreCase) ||
+                span.StartsWith("[server] FATAL:", StringComparison.OrdinalIgnoreCase) ||
+                span.StartsWith("CRITICAL:", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProcessLogLevel.Critical;
+            }
+
             if (span.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase) ||
                 span.StartsWith("[server] ERROR:", StringComparison.OrdinalIgnoreCase) ||
-                span.StartsWith("FATAL:", StringComparison.OrdinalIgnoreCase) ||
-                span.StartsWith("[server] FATAL:", StringComparison.OrdinalIgnoreCase) ||
-                span.StartsWith("CRITICAL:", StringComparison.OrdinalIgnoreCase) ||
                 span.Contains("Exception in thread", StringComparison.OrdinalIgnoreCase) ||
                 span.Contains("java.lang.", StringComparison.OrdinalIgnoreCase) ||
                 span.StartsWith("Error:", StringComparison.OrdinalIgnoreCase) ||
@@ -89,11 +107,28 @@ namespace ScrcpyDex.Core.IO
                 return ProcessLogLevel.Error;
             }
 
+            // 1b. Trace / Debug
+            if (span.StartsWith("TRACE:", StringComparison.OrdinalIgnoreCase) ||
+                span.StartsWith("[server] TRACE:", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProcessLogLevel.Trace;
+            }
+
+            if (span.StartsWith("DEBUG:", StringComparison.OrdinalIgnoreCase) ||
+                span.StartsWith("[server] DEBUG:", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProcessLogLevel.Debug;
+            }
+
+            if (span.StartsWith("SUCCESS:", StringComparison.OrdinalIgnoreCase) ||
+                span.StartsWith("[Success]", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProcessLogLevel.Success;
+            }
+
             // 2. Benign informational messages (even when emitted to stderr by scrcpy/adb)
             if (span.StartsWith("INFO:", StringComparison.OrdinalIgnoreCase) ||
                 span.StartsWith("[server] INFO:", StringComparison.OrdinalIgnoreCase) ||
-                span.StartsWith("DEBUG:", StringComparison.OrdinalIgnoreCase) ||
-                span.StartsWith("[server] DEBUG:", StringComparison.OrdinalIgnoreCase) ||
                 span.Contains("file pushed", StringComparison.OrdinalIgnoreCase) ||
                 span.Contains("files pushed", StringComparison.OrdinalIgnoreCase) ||
                 span.StartsWith("* daemon", StringComparison.OrdinalIgnoreCase) ||
@@ -140,7 +175,13 @@ namespace ScrcpyDex.Core.IO
                     if (line != null)
                     {
                         var level = ClassifyLogLevel(line, isStderr);
-                        var entry = new ProcessLogEntry(DateTime.UtcNow, line, level);
+                        // External process stream timestamps are captured in UTC and normalized consistently to local time
+                        var entry = new ProcessLogEntry(
+                            DateTimeOffset.UtcNow,
+                            line,
+                            level,
+                            _category,
+                            LogClockSource.ProcessStreamUtc);
                         _channel.Writer.TryWrite(entry);
                         EntryReceived?.Invoke(entry);
                     }
@@ -149,7 +190,12 @@ namespace ScrcpyDex.Core.IO
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                var entry = new ProcessLogEntry(DateTime.UtcNow, $"[Stream error: {ex.Message}]", ProcessLogLevel.Error);
+                var entry = new ProcessLogEntry(
+                    DateTimeOffset.UtcNow,
+                    $"[Stream error: {ex.Message}]",
+                    ProcessLogLevel.Error,
+                    _category,
+                    LogClockSource.ProcessStreamUtc);
                 _channel.Writer.TryWrite(entry);
                 EntryReceived?.Invoke(entry);
             }

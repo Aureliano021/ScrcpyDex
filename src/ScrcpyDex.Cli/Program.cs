@@ -120,7 +120,13 @@ namespace ScrcpyDex.Cli
             Console.WriteLine("  --fps, --max-fps <FPS>          Maximum video frame rate (e.g., 60, 120)");
             Console.WriteLine("  --bitrate <RATE>        Video encoding bit rate (e.g., 8M, 12000000)");
             Console.WriteLine("  --codec <CODEC>         Video codec: h264 or h265 (default: h264)");
-            Console.WriteLine("  --mouse <DRIVER>        Mouse input driver: uhid (default) or sdk");
+            Console.WriteLine("  --keyboard <DRIVER>     Keyboard driver: auto (default), uhid, sdk, aoa, or disabled");
+            Console.WriteLine("  --mouse <DRIVER>        Mouse input driver: auto (default), uhid, sdk, aoa, or disabled");
+            Console.WriteLine("  --release-key <KEY>     Shortcut/release modifier: LeftAlt, RightAlt, RightCtrl, WindowsKey");
+            Console.WriteLine("  --mouse-sensitivity <N> Mouse speed multiplier (0.25 - 3.0, default: 1.0)");
+            Console.WriteLine("  --scroll-sensitivity <N> Scroll speed multiplier (0.25 - 3.0, default: 1.0)");
+            Console.WriteLine("  --forward-shortcuts     Forward OS shortcuts to device");
+            Console.WriteLine("  --no-control            Disable keyboard/mouse input forwarding");
             Console.WriteLine("  --render-driver <NAME>  Rendering backend: opengl (Linux default) or direct3d11");
             Console.WriteLine("  --stay-awake            Keep mobile device awake during active session");
             Console.WriteLine("  --turn-screen-off       Turn mobile physical display off while streaming");

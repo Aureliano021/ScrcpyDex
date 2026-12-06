@@ -1024,4 +1024,19 @@ sudo apt install va-driver-all i965-va-driver intel-media-va-driver vainfo mesa-
   <data name="Status_InvalidAdbExecutable" xml:space="preserve">
     <value>Exécutable invalide sélectionné pour adb. Veuillez choisir un binaire Android Debug Bridge valide.</value>
   </data>
+  <data name="Input_Enabled" xml:space="preserve">
+    <value>Activer le transfert d'entrée</value>
+  </data>
+  <data name="Input_KeyboardMode" xml:space="preserve">
+    <value>Mode clavier</value>
+  </data>
+  <data name="Input_MouseSensitivity" xml:space="preserve">
+    <value>Sensibilité de la souris</value>
+  </data>
+  <data name="Input_ScrollSensitivity" xml:space="preserve">
+    <value>Sensibilité du défilement</value>
+  </data>
+  <data name="Input_RestoreOnReconnect" xml:space="preserve">
+    <value>Restaurer l'entrée à la reconnexion</value>
+  </data>
 </root>

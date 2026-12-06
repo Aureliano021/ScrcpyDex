@@ -1024,4 +1024,19 @@ sudo apt install va-driver-all i965-va-driver intel-media-va-driver vainfo mesa-
   <data name="Status_InvalidAdbExecutable" xml:space="preserve">
     <value>Ungültige ausführbare Datei für adb ausgewählt. Bitte wählen Sie eine gültige ADB-Datei aus.</value>
   </data>
+  <data name="Input_Enabled" xml:space="preserve">
+    <value>Eingabeweiterleitung aktivieren</value>
+  </data>
+  <data name="Input_KeyboardMode" xml:space="preserve">
+    <value>Tastatur-Eingabemodus</value>
+  </data>
+  <data name="Input_MouseSensitivity" xml:space="preserve">
+    <value>Mausempfindlichkeit</value>
+  </data>
+  <data name="Input_ScrollSensitivity" xml:space="preserve">
+    <value>Scroll-Empfindlichkeit</value>
+  </data>
+  <data name="Input_RestoreOnReconnect" xml:space="preserve">
+    <value>Eingabe bei Wiederverbindung wiederherstellen</value>
+  </data>
 </root>

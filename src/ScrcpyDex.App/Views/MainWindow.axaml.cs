@@ -13,6 +13,7 @@
 // limitations under the License.
 using System;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using ScrcpyDex.App.ViewModels;
@@ -37,9 +38,12 @@ namespace ScrcpyDex.App.Views
                 TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
                 OuterShellBorder.Background = new SolidColorBrush(Color.Parse("#E00E0E12"));
             }
+
+            Activated += OnMainWindowActivated;
+            Deactivated += OnMainWindowDeactivated;
         }
 
-        private void OnTitleBarPointerPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
+        private void OnTitleBarPointerPressed(object? sender, PointerPressedEventArgs e)
         {
             if (!e.Handled && e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
             {
@@ -69,8 +73,47 @@ namespace ScrcpyDex.App.Views
             }
         }
 
+        protected override void OnPointerMoved(PointerEventArgs e)
+        {
+            base.OnPointerMoved(e);
+            _viewModel?.RecordUiMouseActivity("PointerMoved");
+        }
+
+        protected override void OnPointerPressed(PointerPressedEventArgs e)
+        {
+            base.OnPointerPressed(e);
+            var kind = e.GetCurrentPoint(this).Properties.PointerUpdateKind;
+            _viewModel?.RecordUiMouseActivity($"ButtonPressed:{kind}");
+        }
+
+        protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
+        {
+            base.OnPointerWheelChanged(e);
+            _viewModel?.RecordUiMouseActivity("ScrollWheel");
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            string category = e.KeyModifiers != KeyModifiers.None ? "modifier" : "navigation/action";
+            _viewModel?.RecordUiKeyboardActivity(category);
+        }
+
+        private void OnMainWindowActivated(object? sender, EventArgs e)
+        {
+            _viewModel?.RecordUiFocusChanged(true);
+        }
+
+        private void OnMainWindowDeactivated(object? sender, EventArgs e)
+        {
+            _viewModel?.RecordUiFocusChanged(false);
+        }
+
         protected override void OnClosed(EventArgs e)
         {
+            Activated -= OnMainWindowActivated;
+            Deactivated -= OnMainWindowDeactivated;
+
             if (_viewModel != null)
             {
                 _viewModel.OpenConsoleWindowRequested = null;

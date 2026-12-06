@@ -270,22 +270,50 @@ namespace ScrcpyDex.Core.Configuration
 
     public sealed class InputSection : ObservableObject
     {
-        private string _mouseDriver = "uhid";
+        private bool _enabled = true;
+        private string _keyboardDriver = "auto";
+        private string _mouseDriver = "auto";
         private string _releaseKey = "LeftAlt";
+        private double _mouseSensitivity = 1.0;
+        private double _scrollSensitivity = 1.0;
         private bool _forwardGamepad = false;
-        private bool _forwardShortcuts = false;
+        private bool _forwardShortcuts = true;
+        private bool _restoreInputOnReconnect = true;
+
+        [JsonPropertyName("enabled")]
+        public bool Enabled { get => _enabled; set => SetProperty(ref _enabled, value); }
+
+        [JsonPropertyName("keyboardDriver")]
+        public string KeyboardDriver { get => _keyboardDriver; set => SetProperty(ref _keyboardDriver, value ?? "auto"); }
 
         [JsonPropertyName("mouseDriver")]
-        public string MouseDriver { get => _mouseDriver; set => SetProperty(ref _mouseDriver, value); }
+        public string MouseDriver { get => _mouseDriver; set => SetProperty(ref _mouseDriver, value ?? "auto"); }
 
         [JsonPropertyName("releaseKey")]
-        public string ReleaseKey { get => _releaseKey; set => SetProperty(ref _releaseKey, value); }
+        public string ReleaseKey { get => _releaseKey; set => SetProperty(ref _releaseKey, value ?? "LeftAlt"); }
+
+        [JsonPropertyName("mouseSensitivity")]
+        public double MouseSensitivity
+        {
+            get => _mouseSensitivity;
+            set => SetProperty(ref _mouseSensitivity, System.Math.Clamp(value, 0.25, 3.0));
+        }
+
+        [JsonPropertyName("scrollSensitivity")]
+        public double ScrollSensitivity
+        {
+            get => _scrollSensitivity;
+            set => SetProperty(ref _scrollSensitivity, System.Math.Clamp(value, 0.25, 3.0));
+        }
 
         [JsonPropertyName("forwardGamepad")]
         public bool ForwardGamepad { get => _forwardGamepad; set => SetProperty(ref _forwardGamepad, value); }
 
         [JsonPropertyName("forwardShortcuts")]
         public bool ForwardShortcuts { get => _forwardShortcuts; set => SetProperty(ref _forwardShortcuts, value); }
+
+        [JsonPropertyName("restoreInputOnReconnect")]
+        public bool RestoreInputOnReconnect { get => _restoreInputOnReconnect; set => SetProperty(ref _restoreInputOnReconnect, value); }
     }
 
     public sealed class DeviceSection : ObservableObject

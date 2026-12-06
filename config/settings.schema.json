@@ -68,10 +68,15 @@
     "input": {
       "type": "object",
       "properties": {
-        "mouseDriver": { "type": "string", "enum": ["uhid", "sdk", "aoa", "disabled"] },
-        "releaseKey": { "type": "string", "enum": ["LeftAlt", "WindowsKey", "RightCtrl"] },
-        "forwardGamepad": { "type": "boolean" },
-        "forwardShortcuts": { "type": "boolean" }
+        "enabled": { "type": "boolean", "default": true },
+        "keyboardDriver": { "type": "string", "enum": ["auto", "uhid", "sdk", "aoa", "disabled"], "default": "auto" },
+        "mouseDriver": { "type": "string", "enum": ["auto", "uhid", "sdk", "aoa", "disabled"], "default": "auto" },
+        "releaseKey": { "type": "string", "enum": ["LeftAlt", "RightAlt", "RightCtrl", "WindowsKey"], "default": "LeftAlt" },
+        "mouseSensitivity": { "type": "number", "minimum": 0.25, "maximum": 3.0, "default": 1.0 },
+        "scrollSensitivity": { "type": "number", "minimum": 0.25, "maximum": 3.0, "default": 1.0 },
+        "forwardGamepad": { "type": "boolean", "default": false },
+        "forwardShortcuts": { "type": "boolean", "default": true },
+        "restoreInputOnReconnect": { "type": "boolean", "default": true }
       },
       "required": ["mouseDriver", "releaseKey"]
     },

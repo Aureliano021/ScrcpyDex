@@ -203,46 +203,59 @@ namespace ScrcpyDex.Core.Adb
             var outputBuilder = new StringBuilder();
             var errorBuilder = new StringBuilder();
 
-            await using var stream = new NonBlockingProcessStream(1024);
-            stream.EntryReceived += entry =>
-            {
-                if (entry.IsError)
-                {
-                    lock (errorBuilder) errorBuilder.AppendLine(entry.Text);
-                }
-                else
-                {
-                    lock (outputBuilder) outputBuilder.AppendLine(entry.Text);
-                }
-            };
-
-            if (!process.Start())
-            {
-                throw new InvalidOperationException("Failed to start ADB process.");
-            }
-
-            // Bind to job tracker immediately
-            _jobTracker?.AssignProcess(process);
-            stream.Bind(process);
-
+            var stream = new NonBlockingProcessStream(1024);
             try
             {
-                await process.WaitForExitAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
+                stream.EntryReceived += entry =>
+                {
+                    if (entry.IsError)
+                    {
+                        lock (errorBuilder) errorBuilder.AppendLine(entry.Text);
+                    }
+                    else
+                    {
+                        lock (outputBuilder) outputBuilder.AppendLine(entry.Text);
+                    }
+                };
+
+                if (!process.Start())
+                {
+                    throw new InvalidOperationException("Failed to start ADB process.");
+                }
+
+                // Bind to job tracker immediately
+                _jobTracker?.AssignProcess(process);
+                stream.Bind(process);
+
                 try
                 {
-                    if (!process.HasExited) process.Kill();
+                    await process.WaitForExitAsync(ct).ConfigureAwait(false);
+                    await stream.WaitForCompletionAsync(TimeSpan.FromMilliseconds(500), ct).ConfigureAwait(false);
                 }
-                catch { }
-                throw;
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        if (!process.HasExited) process.Kill();
+                    }
+                    catch { }
+                    throw;
+                }
             }
+            finally
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            string finalOutput;
+            string finalError;
+            lock (outputBuilder) finalOutput = outputBuilder.ToString().Trim();
+            lock (errorBuilder) finalError = errorBuilder.ToString().Trim();
 
             return new AdbExecutionResult(
                 process.ExitCode,
-                outputBuilder.ToString().Trim(),
-                errorBuilder.ToString().Trim());
+                finalOutput,
+                finalError);
         }
 
         private void HandleTransportFailure()

@@ -432,5 +432,229 @@ namespace ScrcpyDex.Core.Tests
             Assert.Equal(0, width);
             Assert.Equal(0, height);
         }
+
+        [Theory]
+        [InlineData("Automatic (UHID -> SDK)", "auto")]
+        [InlineData("auto", "auto")]
+        [InlineData("UHID (Physical HID)", "uhid")]
+        [InlineData("uhid", "uhid")]
+        [InlineData("SDK (Android API)", "sdk")]
+        [InlineData("sdk", "sdk")]
+        [InlineData("AOA (Physical USB)", "aoa")]
+        [InlineData("aoa", "aoa")]
+        [InlineData("Disabled", "disabled")]
+        [InlineData("none", "disabled")]
+        public void NormalizeKeyboardDriver_MapsLabelsAndAliasesCorrectly(string rawDriver, string expected)
+        {
+            string normalized = ScrcpyExecutionService.NormalizeKeyboardDriver(rawDriver);
+            Assert.Equal(expected, normalized);
+        }
+
+        [Theory]
+        [InlineData("Automatic (UHID -> SDK)", "auto")]
+        [InlineData("auto", "auto")]
+        public void NormalizeMouseDriver_MapsAutoLabelsCorrectly(string rawDriver, string expected)
+        {
+            string normalized = ScrcpyExecutionService.NormalizeMouseDriver(rawDriver);
+            Assert.Equal(expected, normalized);
+        }
+
+        [Theory]
+        [InlineData("auto", 35, "uhid")]
+        [InlineData("auto", 28, "uhid")]
+        [InlineData("auto", 27, "sdk")]
+        [InlineData("auto", null, "uhid")]
+        [InlineData("sdk", 35, "sdk")]
+        [InlineData("uhid", 26, "uhid")]
+        [InlineData("disabled", 35, "disabled")]
+        public void ResolveEffectiveDrivers_HandlesAutoAndAndroidSdkFallback(string mode, int? sdk, string expected)
+        {
+            var input = new InputSection
+            {
+                Enabled = true,
+                KeyboardDriver = mode,
+                MouseDriver = mode
+            };
+
+            Assert.Equal(expected, ScrcpyExecutionService.ResolveEffectiveKeyboardDriver(input, sdk));
+            Assert.Equal(expected, ScrcpyExecutionService.ResolveEffectiveMouseDriver(input, sdk));
+        }
+
+        [Fact]
+        public void BuildArgumentsList_InputDisabled_EmitsNoControlAndOmitsInputFlags()
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.Enabled = false;
+            settings.Input.ForwardGamepad = true;
+
+            List<string> args = ScrcpyExecutionService.BuildArgumentsList(settings);
+
+            Assert.Contains("--no-control", args);
+            Assert.DoesNotContain(args, a => a.StartsWith("--mouse"));
+            Assert.DoesNotContain(args, a => a.StartsWith("--keyboard"));
+            Assert.DoesNotContain(args, a => a.StartsWith("--shortcut-mod"));
+            Assert.DoesNotContain(args, a => a.StartsWith("--gamepad"));
+        }
+
+        [Theory]
+        [InlineData("uhid")]
+        [InlineData("sdk")]
+        public void BuildArgumentsList_MouseEnabled_IncludesDesktopMouseBindForRightClickAndDrag(string mouseMode)
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.MouseDriver = mouseMode;
+
+            List<string> args = ScrcpyExecutionService.BuildArgumentsList(settings);
+
+            Assert.Contains($"--mouse={mouseMode}", args);
+            Assert.Contains("--mouse-bind=++++:bhsn", args);
+        }
+
+        [Theory]
+        [InlineData("LeftAlt", true, "lalt")]
+        [InlineData("LeftAlt", false, "lalt,lsuper")]
+        [InlineData("RightCtrl", true, "rctrl")]
+        [InlineData("RightAlt", true, "ralt")]
+        [InlineData("WindowsKey", true, "lsuper")]
+        public void NormalizeShortcutMod_MapsReleaseKeyAndForwardShortcutsCorrectly(string releaseKey, bool forwardShortcuts, string expectedMod)
+        {
+            string actual = ScrcpyExecutionService.NormalizeShortcutMod(releaseKey, forwardShortcuts);
+            Assert.Equal(expectedMod, actual);
+
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.ReleaseKey = releaseKey;
+            settings.Input.ForwardShortcuts = forwardShortcuts;
+            List<string> args = ScrcpyExecutionService.BuildArgumentsList(settings);
+            Assert.Contains($"--shortcut-mod={expectedMod}", args);
+        }
+
+        [Fact]
+        public void BuildEnvironmentVariables_AppliesSensitivityWithoutRedundantClickthroughHint()
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.MouseSensitivity = 1.75;
+
+            var env = ScrcpyExecutionService.BuildEnvironmentVariables(settings);
+
+            Assert.False(env.ContainsKey("SDL_MOUSE_FOCUS_CLICKTHROUGH"));
+            Assert.Equal("1", env["SDL_MOUSE_RELATIVE_SYSTEM_SCALE"]);
+            Assert.Equal("1.75", env["SDL_MOUSE_RELATIVE_SPEED_SCALE"]);
+            Assert.Equal("1.75", env["SDL_MOUSE_NORMAL_SPEED_SCALE"]);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task StopAsync_WhenNotRunning_RecordsShutdownReasonCleanlyWithoutProcessExited()
+        {
+            var service = new ScrcpyExecutionService();
+            bool processExitedFired = false;
+            ScrcpyDex.Core.Lifecycle.SessionShutdownReason? stoppedReason = null;
+
+            service.ProcessExited += (_, _) => processExitedFired = true;
+            service.SessionStopped += (_, r) => stoppedReason = r;
+
+            await service.StopAsync(System.TimeSpan.FromSeconds(1), ScrcpyDex.Core.Lifecycle.SessionShutdownReason.UserStop);
+
+            Assert.False(processExitedFired);
+            Assert.Equal(ScrcpyDex.Core.Lifecycle.SessionShutdownReason.UserStop, stoppedReason);
+            Assert.Equal(ScrcpyDex.Core.Lifecycle.SessionShutdownReason.UserStop, service.LastShutdownReason);
+        }
+
+        [Fact]
+        public void BuildEnvironmentVariables_ClampsOutOfRangeSensitivity()
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.MouseSensitivity = 10.0;
+
+            var env = ScrcpyExecutionService.BuildEnvironmentVariables(settings);
+
+            Assert.Equal("3", env["SDL_MOUSE_RELATIVE_SPEED_SCALE"]);
+        }
+
+        [Theory]
+        [InlineData("ERROR: Could not send UHID_CREATE message (keyboard)", true)]
+        [InlineData("ERROR: sc_mouse_uhid_init failed", true)]
+        [InlineData("ERROR: Cannot open /dev/uhid: Permission denied", true)]
+        [InlineData("INFO: Renderer: direct3d11", false)]
+        [InlineData("WARN: Could not push UHID_INPUT message", false)]
+        public void IsUhidInitializationFailure_DetectsUhidErrors(string logLine, bool expected)
+        {
+            Assert.Equal(expected, ScrcpyExecutionService.IsUhidInitializationFailure(logLine));
+        }
+
+        [Fact]
+        public void CreateSdkFallbackSettings_ConvertsAutoToSdkPreservingOtherSettings()
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.KeyboardDriver = "auto";
+            settings.Input.MouseDriver = "auto";
+            settings.Input.MouseSensitivity = 1.5;
+            settings.Input.ScrollSensitivity = 1.25;
+            settings.Input.ReleaseKey = "RightCtrl";
+            settings.Input.RestoreInputOnReconnect = true;
+
+            Assert.True(ScrcpyExecutionService.CanAttemptUhidFallback(settings));
+
+            var fallback = ScrcpyExecutionService.CreateSdkFallbackSettings(settings);
+
+            Assert.Equal("sdk", fallback.Input.KeyboardDriver);
+            Assert.Equal("sdk", fallback.Input.MouseDriver);
+            Assert.Equal(1.5, fallback.Input.MouseSensitivity);
+            Assert.Equal(1.25, fallback.Input.ScrollSensitivity);
+            Assert.Equal("RightCtrl", fallback.Input.ReleaseKey);
+            Assert.True(fallback.Input.RestoreInputOnReconnect);
+        }
+
+        [Fact]
+        public void CreateSdkTransportSettings_ForcesBothUhidDriversToSdk_ForOneUiSplitDesktop()
+        {
+            var settings = new ScrcpyDeXSettings();
+            settings.Input.KeyboardDriver = "auto";
+            settings.Input.MouseDriver = "uhid";
+            settings.Input.ForwardShortcuts = true;
+
+            var sdkSettings = ScrcpyExecutionService.CreateSdkTransportSettings(settings);
+
+            Assert.Equal("sdk", sdkSettings.Input.KeyboardDriver);
+            Assert.Equal("sdk", sdkSettings.Input.MouseDriver);
+            Assert.True(sdkSettings.Input.ForwardShortcuts);
+        }
+
+        [Theory]
+        [InlineData(0.25, -7)]
+        [InlineData(1.0, 0)]
+        [InlineData(3.0, 7)]
+        public void MapSensitivityToAndroidPointerSpeed_MapsExpectedBounds(double sensitivity, int expectedSpeed)
+        {
+            Assert.Equal(expectedSpeed, AdbService.MapSensitivityToAndroidPointerSpeed(sensitivity));
+        }
+
+        [Fact]
+        public void MapConfigToSettings_PreservesAllInputAndReconnectFields()
+        {
+            var config = new DisplayConfig
+            {
+                InputEnabled = true,
+                KeyboardDriver = "sdk",
+                MouseDriver = "auto",
+                ReleaseKey = "RightCtrl",
+                MouseSensitivity = 1.8,
+                ScrollSensitivity = 1.4,
+                ForwardShortcuts = true,
+                ForwardGamepad = true,
+                RestoreInputOnReconnect = true
+            };
+
+            var settings = ScrcpyExecutionService.MapConfigToSettings(config);
+
+            Assert.True(settings.Input.Enabled);
+            Assert.Equal("sdk", settings.Input.KeyboardDriver);
+            Assert.Equal("auto", settings.Input.MouseDriver);
+            Assert.Equal("RightCtrl", settings.Input.ReleaseKey);
+            Assert.Equal(1.8, settings.Input.MouseSensitivity);
+            Assert.Equal(1.4, settings.Input.ScrollSensitivity);
+            Assert.True(settings.Input.ForwardShortcuts);
+            Assert.True(settings.Input.ForwardGamepad);
+            Assert.True(settings.Input.RestoreInputOnReconnect);
+        }
     }
 }
