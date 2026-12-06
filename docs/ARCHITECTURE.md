@@ -4,6 +4,9 @@
 **Status:** Current Architecture Specification  
 **Default Language:** English  
 
+> [!IMPORTANT] Authoritative Subsystem Documentation
+> This document is a high-level executive summary. For full subsystem specifications—including the **Precision Instrument Charcoal & Orange** UI Design System tokens and layout constraints, deterministic state machine transitions, ADB/wireless TLS internals, 6-language `.resx` parity rules, and build/testing guidelines—consult the **[Engineering Knowledge Base (`docs/knowledge-base/00-index.md`)](./knowledge-base/00-index.md)**.
+
 ---
 
 ## 1. Executive Summary

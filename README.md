@@ -72,3 +72,14 @@
    * **Via Wi-Fi (QR Code):** On your phone, open *Developer options → Wireless debugging → Pair device with QR code* and scan the QR Code displayed on the left panel.
 5. Click **Start DeX Session** (or **Start Screen Mirroring** on non-DeX devices).
 6. To stop the session and restore the phone display cleanly, click **Stop Session** or close the `scrcpy` window (`Alt + F4`).
+
+---
+
+## Documentation & Contributing
+
+* **[Engineering Knowledge Base (`docs/knowledge-base/00-index.md`)](docs/knowledge-base/00-index.md)** — Authoritative technical reference covering system topology, the on-device server, ADB/TLS transport, session state machine, Avalonia UI Design System (`Precision Instrument Charcoal & Orange`), 6-language `.resx` localization parity, and build/testing workflows.
+* **[Documentation Index (`docs/README.md`)](docs/README.md)** — Full catalog of architecture, user, troubleshooting, and legal documents.
+* **[Architecture Overview (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — High-level executive architecture summary.
+* **[Linux Setup Guide (`docs/LINUX_SETUP_GUIDE.md`)](docs/LINUX_SETUP_GUIDE.md)** — Installation, udev rules, VA-API decoding, and CLI usage on Linux.
+* **[Troubleshooting & Technical FAQ (`docs/TROUBLESHOOTING_FAQ.md`)](docs/TROUBLESHOOTING_FAQ.md)** — Common issues and diagnostic steps.
+* **[Contributor & Agent Guidelines (`AGENTS.md`)](AGENTS.md)** — Required rules for code quality, localization parity, privacy, and architecture.

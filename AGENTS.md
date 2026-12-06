@@ -9,13 +9,13 @@
 - Prefer plain, technical wording over marketing-style superlatives.
 
 ## Language
-- All repository code, comments, in-repo documentation (`ScrcpyDex/docs/`), logs, and the default user interface text (labels, buttons, tooltips, dialogs, notifications, etc.) must be written in English.
+- All repository code, comments, in-repo documentation (`docs/` and `docs/knowledge-base/`), logs, and default user interface text (labels, buttons, tooltips, dialogs, notifications, etc.) must be written in English.
 - Localized user interface strings are permitted only inside dedicated translation resource files (e.g., `.resx`). English is the default and fallback language, and every string must exist in English first.
-- Portuguese is permitted in chat interactions with the user, in translation resource files, and in the external Obsidian knowledge base (`C:\obsidian\Projetos\ScrcpyDex\DOCS`).
+- Portuguese is permitted in chat interactions with the user, in translation resource files, and in the maintainer's external Obsidian mirror (if present).
 
-## Obsidian Knowledge Base Synchronization
-- **Pre-Task Context Acquisition**: Whenever starting to analyze, debug, or implement any feature or change, first consult the external Obsidian documentation at `C:\obsidian\Projetos\ScrcpyDex\DOCS` (starting at `00 - Índice e Mapa de Conteúdo (MOC).md`) to rapidly acquire system context before scanning the repository.
-- **Post-Task Documentation Maintenance**: Whenever concluding an implementation, architectural change, or technical analysis, verify and update the affected topic notes in `C:\obsidian\Projetos\ScrcpyDex\DOCS` to correct outdated details and keep the knowledge base synchronized with the current state of the project.
+## Knowledge Base Synchronization
+- **Pre-Task Context Acquisition**: Before analyzing, debugging, modifying UI, or implementing any feature or change, first consult the in-repo engineering knowledge base at `docs/knowledge-base/00-index.md` (paying particular attention to `09-desktop-ui-design-system-and-cli.md` for UI/Design System constraints, `08-configuration-persistence-and-localization.md` for 6-language `.resx` parity, and `10-contributor-agent-build-and-testing-guide.md` for build/testing rules).
+- **Post-Task Documentation Maintenance**: Whenever concluding an implementation, architectural change, or technical analysis, verify and update the affected topic notes in `docs/knowledge-base/` so the documentation stays synchronized with the codebase (and mirror updates to the maintainer's local Obsidian vault if present).
 
 ## Privacy & Data Minimization
 - Never commit or document real personal, machine, network, or hardware identifiers.
