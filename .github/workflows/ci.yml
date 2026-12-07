@@ -119,7 +119,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION="2.1.0"
+            VERSION="2.1.1"
           fi
           echo "VERSION=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -167,7 +167,7 @@ jobs:
           if ($ref -like "refs/tags/v*") {
             $ver = $ref.Substring(11)
           } else {
-            $ver = "2.1.0"
+            $ver = "2.1.1"
           }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 

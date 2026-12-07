@@ -736,8 +736,10 @@ namespace ScrcpyDex.Services
                     "Could not determine device Wi-Fi IP address. Ensure the phone is connected to the same Wi-Fi network.");
             }
 
-            // Step 2: Prefer native Android Wireless Debugging TLS port (works even when mDNS is blocked)
+            // Step 2: Connect via native Android Wireless Debugging TLS port (works even when mDNS is blocked).
+            // Unencrypted legacy 'adb tcpip 5555' fallback is intentionally disabled for transport security.
             int? tlsPort = await GetWirelessTlsPortAsync(usbSerial, ct).ConfigureAwait(false);
+            string tlsDetail = string.Empty;
             if (tlsPort.HasValue && tlsPort.Value is >= 1 and <= 65535)
             {
                 string tlsTarget = $"{ip}:{tlsPort.Value}";
@@ -768,61 +770,17 @@ namespace ScrcpyDex.Services
                         $"Connected wirelessly via TLS to {tlsTarget}.",
                         IsTls: true);
                 }
-            }
 
-            // Step 3: Fallback to legacy non-TLS TCP/IP mode (port 5555)
-            var tcpipResult = await _resilience.ExecuteDirectAsync(
-                $"-s {usbSerial} tcpip {port}",
-                TimeSpan.FromSeconds(8),
-                ct).ConfigureAwait(false);
-
-            if (!tcpipResult.Succeeded)
-            {
-                string detail = string.IsNullOrWhiteSpace(tcpipResult.Error) ? tcpipResult.Output : tcpipResult.Error;
-                return new WirelessTransitionResult(
-                    false,
-                    null,
-                    ip,
-                    port,
-                    $"Failed to enable ADB TCP/IP mode on port {port}: {detail}".Trim());
-            }
-
-            string targetSerial = $"{ip}:{port}";
-
-            // adbd restarts in TCP/IP mode; retry connect briefly while the listening socket comes up
-            string lastOutput = string.Empty;
-            for (int attempt = 0; attempt < 4; attempt++)
-            {
-                int delayMs = attempt == 0 ? 1500 : 1000;
-                await Task.Delay(delayMs, ct).ConfigureAwait(false);
-
-                var connectResult = await _resilience.ExecuteDirectAsync(
-                    $"connect {targetSerial}",
-                    TimeSpan.FromSeconds(6),
-                    ct).ConfigureAwait(false);
-
-                lastOutput = string.IsNullOrWhiteSpace(connectResult.Output) ? connectResult.Error : connectResult.Output;
-                if (connectResult.Succeeded && IsAdbConnectSuccess(lastOutput))
-                {
-                    _resilience.ResetCircuitBreaker();
-                    return new WirelessTransitionResult(
-                        true,
-                        targetSerial,
-                        ip,
-                        port,
-                        $"Connected wirelessly (unencrypted TCP/IP) to {targetSerial}.",
-                        IsTls: false);
-                }
+                tlsDetail = string.IsNullOrWhiteSpace(tlsOut) ? string.Empty : $" ({tlsOut.Trim()})";
             }
 
             return new WirelessTransitionResult(
                 false,
-                targetSerial,
+                null,
                 ip,
-                port,
-                string.IsNullOrWhiteSpace(lastOutput)
-                    ? $"Timed out connecting to {targetSerial}."
-                    : lastOutput.Trim());
+                tlsPort ?? 0,
+                $"Could not establish encrypted TLS Wireless Debugging{tlsDetail}. Pair this PC once via QR Code and ensure the current Wi-Fi network is trusted in Developer options → Wireless debugging.",
+                IsTls: false);
         }
 
         public async Task<bool> PairWirelessDeviceAsync(string host, int port, string pairingCode, CancellationToken ct = default)
